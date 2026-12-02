@@ -1,144 +1,222 @@
 """
 trainer.py
-Pipeline completo de treinamento do modelo LSTM+Attention para LibrasAI.
+Treinamento do modelo LSTM + Attention.
+
+Uso:
+    python -m src.model.trainer                  # usa data/raw e models/
+    python -m src.model.trainer --epochs 50
+    python -m src.model.trainer --data outra/pasta --out outra/saida
+
+Entrada: data/raw/<SINAL>/<n>.npy, cada arquivo com formato (30, 126)
+(formato bruto definido em src/features.py, gravado pelo coletor).
+
+Saída em models/:
+    libras_model.keras      modelo treinado
+    model_metadata.json     classes, formato das features, threshold, métricas
+    training_history.png    curvas de acurácia/loss
+    confusion_matrix.png    matriz de confusão da validação
 """
 
-import os
-os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-
+import argparse
 import json
-import joblib
-import numpy as np
-import matplotlib.pyplot as plt
+import os
 from datetime import datetime
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
-from sklearn.metrics import confusion_matrix, classification_report
-from tensorflow.keras.utils import to_categorical
-from tensorflow.keras.callbacks import (
-    EarlyStopping, ModelCheckpoint, ReduceLROnPlateau, TensorBoard
+from pathlib import Path
+from typing import List, Tuple
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+import numpy as np
+
+from src.features import (
+    FEATURE_SIZE, FEATURE_VERSION, RAW_FRAME_SIZE, SEQUENCE_LENGTH,
+    normalize_batch,
 )
-import seaborn as sns
+from src.model.artifacts import (
+    DATA_RAW_DIR, DEFAULT_THRESHOLD, MODELS_DIR, metadata_path, model_path,
+)
 
-from src.model.lstm_model import build_lstm_model
-
-# Caminhos
-BASE_DIR = os.path.dirname(__file__)
-DATA_RAW_DIR = os.path.join(BASE_DIR, "..", "..", "data", "raw")
-DATA_PROCESSED_DIR = os.path.join(BASE_DIR, "..", "..", "data", "processed")
-MODELS_DIR = os.path.join(BASE_DIR, "..", "..", "models")
-
-# Hiperparâmetros
-SEQUENCE_LENGTH = 30
-FEATURE_SIZE = 42
 EPOCHS = 150
 BATCH_SIZE = 32
 VALIDATION_SPLIT = 0.2
-CONFIDENCE_THRESHOLD = 0.70
+MIN_TARGET_ACCURACY = 0.80
 
-def load_data(data_dir: str):
-    """Carrega as sequências e lida o LabelEncoder via joblib."""
-    X, y_raw = [], []
-    class_names = sorted([
-        d for d in os.listdir(data_dir)
-        if os.path.isdir(os.path.join(data_dir, d))
-    ])
 
-    if not class_names:
-        raise ValueError(f"[ERRO] Nenhum sinal encontrado em {data_dir}.")
+def load_raw_dataset(data_dir: Path) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    """
+    Lê todas as sequências brutas de ``data_dir``.
 
-    for sign in class_names:
-        sign_dir = os.path.join(data_dir, sign)
-        sequences = [f for f in os.listdir(sign_dir) if f.endswith(".npy")]
+    Returns:
+        X_raw (N, 30, 126), y (N,) com índices de classe, lista de classes.
+    """
+    data_dir = Path(data_dir)
+    if not data_dir.is_dir():
+        raise FileNotFoundError(
+            f"Pasta de dados não encontrada: {data_dir}\n"
+            "Colete amostras primeiro: python -m src.capture.collector"
+        )
 
-        for seq_file in sequences:
-            path = os.path.join(sign_dir, seq_file)
-            seq = np.load(path)
-            
-            # Pega as primeiras 42 posições (x, y de 21 landmarks) caso as antigas sejam 126
-            if seq.shape[-1] >= 42:
-                seq = seq[:, :42]
-            
-            if seq.shape == (SEQUENCE_LENGTH, FEATURE_SIZE):
-                X.append(seq)
-                y_raw.append(sign)
+    class_names = sorted(d.name for d in data_dir.iterdir() if d.is_dir())
+    X, y, skipped = [], [], []
 
-    X = np.array(X)
-    le = LabelEncoder()
-    y_encoded = le.fit_transform(y_raw)
-    
-    # Salvar LabelEncoder
-    joblib.dump(le, os.path.join(MODELS_DIR, "label_encoder.pkl"))
+    for idx, sign in enumerate(class_names):
+        for path in sorted((data_dir / sign).glob("*.npy")):
+            seq = np.load(path, allow_pickle=False)
+            if seq.shape != (SEQUENCE_LENGTH, RAW_FRAME_SIZE) or not np.all(np.isfinite(seq)):
+                skipped.append((path, seq.shape))
+                continue
+            X.append(seq.astype(np.float32))
+            y.append(idx)
 
-    return X, y_encoded, le, le.classes_.tolist()
+    if skipped:
+        print(f"[AVISO] {len(skipped)} arquivo(s) ignorado(s) por formato inválido "
+              f"(esperado ({SEQUENCE_LENGTH}, {RAW_FRAME_SIZE})). Exemplos:")
+        for path, shape in skipped[:5]:
+            print(f"   {path} -> {shape}")
 
-def plot_training_history(history, output_dir: str):
+    # Remove classes que ficaram sem nenhuma amostra válida
+    counts = np.bincount(np.asarray(y, dtype=int), minlength=len(class_names))
+    kept = [i for i, c in enumerate(counts) if c > 0]
+    remap = {old: new for new, old in enumerate(kept)}
+    class_names = [class_names[i] for i in kept]
+    y = [remap[v] for v in y]
+
+    if len(class_names) < 2:
+        raise ValueError(
+            f"São necessários pelo menos 2 sinais com amostras válidas em {data_dir}; "
+            f"encontrados: {class_names}"
+        )
+
+    return np.stack(X), np.asarray(y, dtype=np.int64), class_names
+
+
+def plot_training_history(history, output_dir: Path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
     fig.suptitle("Histórico de Treinamento - LSTM+Attention", fontsize=14, fontweight="bold")
+    for ax, key, title in ((axes[0], "accuracy", "Acurácia"), (axes[1], "loss", "Loss")):
+        ax.plot(history.history[key], label="Treino")
+        ax.plot(history.history[f"val_{key}"], label="Validação")
+        ax.set_title(title)
+        ax.legend()
+    fig.savefig(output_dir / "training_history.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
 
-    axes[0].plot(history.history["accuracy"], label="Treino")
-    axes[0].plot(history.history["val_accuracy"], label="Validação")
-    axes[0].set_title("Acurácia")
-    axes[0].legend()
 
-    axes[1].plot(history.history["loss"], label="Treino")
-    axes[1].plot(history.history["val_loss"], label="Validação")
-    axes[1].set_title("Loss")
-    axes[1].legend()
+def plot_confusion_matrix(y_true, y_pred, class_names, output_dir: Path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from sklearn.metrics import ConfusionMatrixDisplay
 
-    path = os.path.join(output_dir, "training_history.png")
-    plt.savefig(path, dpi=150, bbox_inches="tight")
-    plt.close()
+    fig, ax = plt.subplots(figsize=(10, 8))
+    ConfusionMatrixDisplay.from_predictions(
+        y_true, y_pred, labels=list(range(len(class_names))),
+        display_labels=class_names, cmap="Blues", ax=ax, colorbar=False,
+    )
+    ax.set_title("Matriz de Confusão", fontsize=14, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(output_dir / "confusion_matrix.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
 
-def plot_confusion_matrix(y_true, y_pred, class_names: list, output_dir: str):
-    cm = confusion_matrix(y_true, y_pred)
-    plt.figure(figsize=(10, 8))
-    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues",
-                xticklabels=class_names, yticklabels=class_names)
-    plt.title("Matriz de Confusão", fontsize=14, fontweight="bold")
-    plt.tight_layout()
-    path = os.path.join(output_dir, "confusion_matrix.png")
-    plt.savefig(path, dpi=150, bbox_inches="tight")
-    plt.close()
 
-def train():
-    os.makedirs(MODELS_DIR, exist_ok=True)
-    os.makedirs(DATA_PROCESSED_DIR, exist_ok=True)
+def train(data_dir: Path = DATA_RAW_DIR,
+          models_dir: Path = MODELS_DIR,
+          epochs: int = EPOCHS,
+          batch_size: int = BATCH_SIZE,
+          make_plots: bool = True,
+          verbose: int = 1) -> dict:
+    """Treina, salva modelo + metadados e devolve os metadados."""
+    from sklearn.metrics import classification_report
+    from sklearn.model_selection import train_test_split
+    from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint, ReduceLROnPlateau
 
-    X, y, le, class_names = load_data(DATA_RAW_DIR)
+    from src.model.lstm_model import build_lstm_model
+
+    models_dir = Path(models_dir)
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    X_raw, y, class_names = load_raw_dataset(data_dir)
+    X = normalize_batch(X_raw)
     num_classes = len(class_names)
+    print(f"[INFO] {len(X)} sequências, {num_classes} sinais: {class_names}")
 
+    # TODO (Fase 1): separar por sinalizador em vez de divisão aleatória.
+    min_count = int(np.bincount(y).min())
+    stratify = y if min_count >= 2 else None
     X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=VALIDATION_SPLIT, random_state=42, stratify=y
+        X, y, test_size=VALIDATION_SPLIT, random_state=42, stratify=stratify,
     )
 
-    model = build_lstm_model(num_classes, feature_size=FEATURE_SIZE)
-    model.summary()
+    model = build_lstm_model(num_classes)
+    if verbose:
+        model.summary()
 
-    model_path = os.path.join(MODELS_DIR, "libras_attention.h5")
-    
+    out_model = model_path(models_dir)
     callbacks = [
         EarlyStopping(monitor="val_accuracy", patience=20, restore_best_weights=True),
-        ModelCheckpoint(model_path, monitor="val_accuracy", save_best_only=True),
-        ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=10, min_lr=1e-6)
+        ModelCheckpoint(str(out_model), monitor="val_accuracy", save_best_only=True),
+        ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=10, min_lr=1e-6),
     ]
 
     history = model.fit(
         X_train, y_train,
-        epochs=EPOCHS,
-        batch_size=BATCH_SIZE,
+        epochs=epochs,
+        batch_size=batch_size,
         validation_data=(X_val, y_val),
-        callbacks=callbacks
+        callbacks=callbacks,
+        verbose=verbose,
     )
+    # Garante que o arquivo final tem os melhores pesos (restore_best_weights)
+    model.save(out_model)
 
-    loss, accuracy = model.evaluate(X_val, y_val, verbose=0)
-    print(f"Meta atingida? {'Sim' if accuracy >= 0.8 else 'Nao'} - Acc: {accuracy:.4f}")
-
+    val_loss, val_acc = model.evaluate(X_val, y_val, verbose=0)
     y_pred = np.argmax(model.predict(X_val, verbose=0), axis=1)
-    print(classification_report(y_val, y_pred, target_names=class_names))
 
-    plot_training_history(history, MODELS_DIR)
-    plot_confusion_matrix(y_val, y_pred, class_names, MODELS_DIR)
+    print(f"\nAcurácia de validação: {val_acc:.4f} "
+          f"(meta {MIN_TARGET_ACCURACY:.0%}: {'atingida' if val_acc >= MIN_TARGET_ACCURACY else 'NÃO atingida'})")
+    print(classification_report(
+        y_val, y_pred, labels=list(range(num_classes)),
+        target_names=class_names, zero_division=0,
+    ))
+
+    metadata = {
+        "class_names": class_names,
+        "num_classes": num_classes,
+        "sequence_length": SEQUENCE_LENGTH,
+        "raw_frame_size": RAW_FRAME_SIZE,
+        "feature_size": FEATURE_SIZE,
+        "feature_version": FEATURE_VERSION,
+        "confidence_threshold": DEFAULT_THRESHOLD,
+        "best_val_accuracy": float(val_acc),
+        "val_loss": float(val_loss),
+        "num_samples": int(len(X)),
+        "epochs_run": len(history.history["loss"]),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+    }
+    with open(metadata_path(models_dir), "w", encoding="utf-8") as f:
+        json.dump(metadata, f, ensure_ascii=False, indent=2)
+
+    if make_plots:
+        plot_training_history(history, models_dir)
+        plot_confusion_matrix(y_val, y_pred, class_names, models_dir)
+
+    print(f"[OK] Modelo salvo em {out_model}")
+    return metadata
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Treina o modelo LibrasAI.")
+    parser.add_argument("--data", type=Path, default=DATA_RAW_DIR)
+    parser.add_argument("--out", type=Path, default=MODELS_DIR)
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    args = parser.parse_args()
+    train(args.data, args.out, args.epochs, args.batch_size)
+
 
 if __name__ == "__main__":
-    train()
+    main()
