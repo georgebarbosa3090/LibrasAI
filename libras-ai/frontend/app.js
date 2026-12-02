@@ -36,7 +36,6 @@ const videoUpload = $('video-upload');
 const currentContextText = $('current-context-text');
 const btnClearContext = $('btn-clear-context');
 const aiChatInput = $('ai-chat-input');
-const btnSendMessage = $('btn-send-message');
 
 // Canvas fora da tela onde o vídeo é desenhado espelhado antes do MediaPipe
 const mirrorCanvas = document.createElement('canvas');
@@ -113,14 +112,10 @@ function send(payload) {
 function connectWebSocket() {
     ws = new WebSocket(websocketUrl());
 
-    ws.onopen = () => {
-        wsStatus.textContent = 'Conectado';
-        wsStatus.className = 'metric-value accent-green';
-    };
+    ws.onopen = () => setConnection(true);
 
     ws.onclose = () => {
-        wsStatus.textContent = 'Desconectado';
-        wsStatus.className = 'metric-value';
+        setConnection(false);
         awaitingResponse = false;
         setTimeout(connectWebSocket, 3000);
     };
@@ -138,11 +133,16 @@ function connectWebSocket() {
     };
 }
 
+function setConnection(connected) {
+    wsStatus.dataset.state = connected ? 'on' : 'off';
+    wsStatus.querySelector('.status-text').textContent = connected ? 'Conectado' : 'Desconectado';
+}
+
 function handleStatus(data) {
     if (data.sequence_length) sequenceLength = data.sequence_length;
     if (!data.layout || data.layout.raw_format !== EXPECTED_RAW_FORMAT) {
         layout = null;
-        showBanner('Servidor e página em versões diferentes. Atualize o servidor e recarregue a página.');
+        showBanner(['Servidor e página em versões diferentes. Atualize o servidor e recarregue a página.']);
         return;
     }
     layout = data.layout;
@@ -150,62 +150,98 @@ function handleStatus(data) {
     if (data.model_loaded) {
         modelBanner.hidden = true;
     } else {
-        showBanner(
-            'Modelo ainda não treinado. Importe uma base (python -m src.datasets.importer) ou ' +
-            'colete amostras (python -m src.capture.collector) e treine (python -m src.model.trainer). ' +
-            'A câmera funciona, mas não há reconhecimento.');
+        showBanner([
+            'Nenhum modelo treinado. Importe uma base com ',
+            { code: 'python -m src.datasets.importer' }, ' ou colete amostras com ',
+            { code: 'python -m src.capture.collector' }, ' e treine com ',
+            { code: 'python -m src.model.trainer' },
+            '. A detecção funciona, mas os sinais ainda não são reconhecidos.',
+        ]);
     }
 }
 
-function showBanner(text) {
+// parts: textos e {code: '...'}; montado com textContent (sem HTML)
+function showBanner(parts) {
+    modelBanner.replaceChildren(...parts.map((part) => {
+        if (typeof part === 'string') return document.createTextNode(part);
+        const code = document.createElement('code');
+        code.textContent = part.code;
+        return code;
+    }));
     modelBanner.hidden = false;
-    modelBanner.textContent = text;
 }
 
 function formatSign(label) {
     return label.replace(/_/g, ' ');
 }
 
+function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+}
+
+function percent(value) {
+    return `${Math.round(value * 100)}%`;
+}
+
+function meter(value) {
+    const track = el('div', 'meter-track');
+    const fill = el('div', 'meter-fill');
+    fill.style.width = percent(Math.max(0, Math.min(1, value)));
+    track.append(fill);
+    return track;
+}
+
 function handlePrediction(data) {
     totalPredictions++;
-    metricTotal.textContent = totalPredictions;
+    metricTotal.textContent = `${totalPredictions} ${totalPredictions === 1 ? 'análise' : 'análises'}`;
 
-    signPanel.replaceChildren();
-    const name = document.createElement('div');
-    const conf = document.createElement('div');
-    name.className = 'sign-name';
-    conf.className = 'sign-confidence';
-
+    const top = data.top || [];
+    const parts = [];
     if (data.label) {
-        name.textContent = formatSign(data.label);
-        conf.textContent = `Confiança: ${(data.confidence * 100).toFixed(1)}%`;
+        parts.push(el('p', 'sign-label', formatSign(data.label)));
+        const row = el('div', 'meter');
+        row.append(meter(data.confidence), el('span', null, `${percent(data.confidence)} de confiança`));
+        parts.push(row);
     } else {
-        name.textContent = '…';
-        const best = data.top && data.top[0];
-        conf.textContent = best
-            ? `Incerto (talvez ${formatSign(best[0])}, ${(best[1] * 100).toFixed(0)}%)`
-            : 'Incerto';
+        parts.push(el('p', 'sign-label is-uncertain', 'Sinal não identificado'));
     }
-    signPanel.append(name, conf);
+
+    const others = top.filter(([name]) => name !== data.label).slice(0, 3);
+    if (others.length) {
+        const list = el('ul', 'alternatives');
+        list.setAttribute('aria-label', data.label ? 'Outras possibilidades' : 'Mais prováveis');
+        for (const [name, value] of others) {
+            const item = el('li');
+            item.append(el('span', 'alt-name', formatSign(name)), meter(value), el('span', 'alt-value', percent(value)));
+            list.append(item);
+        }
+        parts.push(list);
+    }
+    signPanel.replaceChildren(...parts);
 
     if (data.committed && data.label) {
         const sign = formatSign(data.label);
         currentContext.push(sign);
-        currentContextText.textContent = currentContext.join(' ');
+        updatePhrase();
         addChatMessage(sign, data.response || '', 'sign');
     }
 }
 
+function updatePhrase() {
+    const empty = currentContext.length === 0;
+    currentContextText.classList.toggle('is-empty', empty);
+    currentContextText.textContent = empty
+        ? 'Os sinais confirmados aparecem aqui.'
+        : currentContext.join(' ');
+}
+
 function addChatMessage(title, text, kind) {
-    const msg = document.createElement('div');
-    msg.className = `chat-message chat-${kind}`;
-    const head = document.createElement('div');
-    head.className = 'chat-sinal';
-    head.textContent = title;
-    const body = document.createElement('div');
-    body.className = 'chat-text';
-    body.textContent = text;
-    msg.append(head, body);
+    const msg = el('div', `chat-message chat-${kind}`);
+    msg.append(el('span', 'chat-author', title));
+    if (text) msg.append(el('p', 'chat-text', text));
     chatContainer.append(msg);
     chatContainer.scrollTop = chatContainer.scrollHeight;
 }
@@ -239,12 +275,18 @@ async function sendFrame() {
     await holistic.send({ image: mirrorCanvas });
 }
 
-function describeDetection(results) {
+const detectionItems = {
+    hands: metricHands.querySelector('[data-part="hands"]'),
+    face: metricHands.querySelector('[data-part="face"]'),
+    pose: metricHands.querySelector('[data-part="pose"]'),
+};
+
+function updateDetection(results) {
     const nHands = (results.leftHandLandmarks ? 1 : 0) + (results.rightHandLandmarks ? 1 : 0);
-    const parts = [nHands === 1 ? '1 mão' : `${nHands} mãos`];
-    if (results.faceLandmarks) parts.push('rosto');
-    if (results.poseLandmarks) parts.push('corpo');
-    return { text: parts.join(' · '), any: nHands > 0 };
+    detectionItems.hands.textContent = nHands === 2 ? 'Duas mãos' : nHands === 1 ? 'Uma mão' : 'Mãos';
+    detectionItems.hands.classList.toggle('on', nHands > 0);
+    detectionItems.face.classList.toggle('on', Boolean(results.faceLandmarks));
+    detectionItems.pose.classList.toggle('on', Boolean(results.poseLandmarks));
 }
 
 function onResults(results) {
@@ -255,9 +297,7 @@ function onResults(results) {
     canvasCtx.save();
     canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
 
-    const detection = describeDetection(results);
-    metricHands.textContent = detection.text;
-    metricHands.className = detection.any ? 'metric-value accent-cyan' : 'metric-value accent-purple';
+    updateDetection(results);
 
     if (results.poseLandmarks && typeof POSE_CONNECTIONS !== 'undefined') {
         drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS,
@@ -296,11 +336,18 @@ function setMirrored(mirrored) {
     canvasElement.style.transform = mirrored ? 'none' : 'scaleX(-1)';
 }
 
+function setSourceButtons() {
+    for (const [btn, source] of [[btnWebcam, 'webcam'], [btnVideo, 'video']]) {
+        const active = activeSource === source;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+    }
+}
+
 btnWebcam.addEventListener('click', () => {
     if (activeSource === 'webcam') return;
     activeSource = 'webcam';
-    btnWebcam.classList.add('active');
-    btnVideo.classList.remove('active');
+    setSourceButtons();
     videoElement.removeAttribute('src');
     videoElement.controls = false;
     setMirrored(true);
@@ -310,8 +357,7 @@ btnWebcam.addEventListener('click', () => {
 
 btnVideo.addEventListener('click', () => {
     activeSource = 'video';
-    btnVideo.classList.add('active');
-    btnWebcam.classList.remove('active');
+    setSourceButtons();
     camera.stop();
     setMirrored(false);
     resetBuffer(true);
@@ -329,11 +375,12 @@ videoUpload.addEventListener('change', (e) => {
 // ─── Contexto e chat ────────────────────────────────────────────────────────
 btnClearContext.addEventListener('click', () => {
     currentContext = [];
-    currentContextText.textContent = 'Nenhum sinal detectado ainda...';
+    updatePhrase();
     resetBuffer(true);
 });
 
-btnSendMessage.addEventListener('click', () => {
+$('chat-form').addEventListener('submit', (e) => {
+    e.preventDefault();
     const text = aiChatInput.value.trim();
     if (!text) return;
     addChatMessage('Você', text, 'user');
@@ -341,9 +388,6 @@ btnSendMessage.addEventListener('click', () => {
     aiChatInput.value = '';
 });
 
-aiChatInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') btnSendMessage.click();
-});
 
 // ─── Inicialização ──────────────────────────────────────────────────────────
 const camera = new Camera(videoElement, {
@@ -356,10 +400,10 @@ const camera = new Camera(videoElement, {
 
 function startCamera() {
     statusOverlay.hidden = false;
-    statusOverlay.textContent = 'Carregando câmera e MediaPipe...';
+    statusOverlay.textContent = 'Carregando câmera e modelo de detecção…';
     camera.start().catch((err) => {
         statusOverlay.textContent =
-            'Não foi possível acessar a câmera. Verifique a permissão do navegador ou use "Vídeo gravado".';
+            'Não foi possível acessar a câmera. Verifique a permissão do navegador ou use um arquivo de vídeo.';
         console.error(err);
     });
 }
