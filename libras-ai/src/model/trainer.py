@@ -6,9 +6,11 @@ Uso:
     python -m src.model.trainer                  # usa data/raw e models/
     python -m src.model.trainer --epochs 50
     python -m src.model.trainer --data outra/pasta --out outra/saida
+    python -m src.model.trainer --features hands   # só mãos (comparação)
 
-Entrada: data/raw/<SINAL>/<n>.npy, cada arquivo com formato (30, 126)
-(formato bruto definido em src/features.py, gravado pelo coletor).
+Entrada: data/raw/<SINAL>/*.npy, cada arquivo com formato (30, 274)
+(formato bruto definido em src/features.py, gravado pelo coletor ou pelo
+importador de bases: python -m src.datasets.importer).
 
 Saída em models/:
     libras_model.keras      modelo treinado
@@ -28,9 +30,10 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 import numpy as np
 
+from src.datasets.manifest import read_manifest
 from src.features import (
-    FEATURE_SIZE, FEATURE_VERSION, RAW_FRAME_SIZE, SEQUENCE_LENGTH,
-    normalize_batch,
+    DEFAULT_FEATURE_SET, FEATURE_SETS, RAW_FORMAT, RAW_FRAME_SIZE, SEQUENCE_LENGTH,
+    get_feature_set, normalize_batch,
 )
 from src.model.artifacts import (
     DATA_RAW_DIR, DEFAULT_THRESHOLD, MODELS_DIR, metadata_path, model_path,
@@ -47,7 +50,7 @@ def load_raw_dataset(data_dir: Path) -> Tuple[np.ndarray, np.ndarray, List[str]]
     Lê todas as sequências brutas de ``data_dir``.
 
     Returns:
-        X_raw (N, 30, 126), y (N,) com índices de classe, lista de classes.
+        X_raw (N, 30, 274), y (N,) com índices de classe, lista de classes.
     """
     data_dir = Path(data_dir)
     if not data_dir.is_dir():
@@ -123,10 +126,21 @@ def plot_confusion_matrix(y_true, y_pred, class_names, output_dir: Path):
     plt.close(fig)
 
 
+def describe_sources(data_dir: Path) -> dict:
+    """Resumo do manifesto: amostras por fonte e número de sinalizadores."""
+    rows = read_manifest(data_dir).values()
+    sources = {}
+    for row in rows:
+        sources[row["source"]] = sources.get(row["source"], 0) + 1
+    signers = {(row["source"], row["signer"]) for row in rows}
+    return {"sources": sources, "num_signers": len(signers)}
+
+
 def train(data_dir: Path = DATA_RAW_DIR,
           models_dir: Path = MODELS_DIR,
           epochs: int = EPOCHS,
           batch_size: int = BATCH_SIZE,
+          feature_set: str = DEFAULT_FEATURE_SET,
           make_plots: bool = True,
           verbose: int = 1) -> dict:
     """Treina, salva modelo + metadados e devolve os metadados."""
@@ -139,19 +153,25 @@ def train(data_dir: Path = DATA_RAW_DIR,
     models_dir = Path(models_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
 
+    fs = get_feature_set(feature_set)
     X_raw, y, class_names = load_raw_dataset(data_dir)
-    X = normalize_batch(X_raw)
+    X = normalize_batch(X_raw, fs.name)
     num_classes = len(class_names)
-    print(f"[INFO] {len(X)} sequências, {num_classes} sinais: {class_names}")
+    sources = describe_sources(data_dir)
+    print(f"[INFO] {len(X)} sequências, {num_classes} sinais, features '{fs.name}' "
+          f"({fs.size} por frame)")
+    if sources["sources"]:
+        print(f"[INFO] Fontes no manifesto: {sources['sources']}, "
+              f"{sources['num_signers']} sinalizador(es)")
 
-    # TODO (Fase 1): separar por sinalizador em vez de divisão aleatória.
+    # TODO (Fase 2): separar treino/validação por sinalizador (manifest.csv).
     min_count = int(np.bincount(y).min())
     stratify = y if min_count >= 2 else None
     X_train, X_val, y_train, y_val = train_test_split(
         X, y, test_size=VALIDATION_SPLIT, random_state=42, stratify=stratify,
     )
 
-    model = build_lstm_model(num_classes)
+    model = build_lstm_model(num_classes, sequence_length=SEQUENCE_LENGTH, feature_size=fs.size)
     if verbose:
         model.summary()
 
@@ -187,9 +207,13 @@ def train(data_dir: Path = DATA_RAW_DIR,
         "class_names": class_names,
         "num_classes": num_classes,
         "sequence_length": SEQUENCE_LENGTH,
+        "raw_format": RAW_FORMAT,
         "raw_frame_size": RAW_FRAME_SIZE,
-        "feature_size": FEATURE_SIZE,
-        "feature_version": FEATURE_VERSION,
+        "feature_set": fs.name,
+        "feature_size": fs.size,
+        "feature_version": fs.version,
+        "sources": sources["sources"],
+        "num_signers": sources["num_signers"],
         "confidence_threshold": DEFAULT_THRESHOLD,
         "best_val_accuracy": float(val_acc),
         "val_loss": float(val_loss),
@@ -214,8 +238,10 @@ def main():
     parser.add_argument("--out", type=Path, default=MODELS_DIR)
     parser.add_argument("--epochs", type=int, default=EPOCHS)
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--features", choices=sorted(FEATURE_SETS), default=DEFAULT_FEATURE_SET,
+                        help="conjunto de features (padrão: holistic = mãos + pose + rosto)")
     args = parser.parse_args()
-    train(args.data, args.out, args.epochs, args.batch_size)
+    train(args.data, args.out, args.epochs, args.batch_size, args.features)
 
 
 if __name__ == "__main__":

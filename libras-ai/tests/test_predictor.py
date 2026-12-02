@@ -26,6 +26,18 @@ class TestSetup:
         with pytest.raises(ValueError, match="Treine novamente"):
             Predictor.from_model(FakeModel(probs_for(0, 0.9)), meta)
 
+    def test_rejects_other_raw_format(self):
+        meta = make_metadata()
+        meta["raw_format"] = "hands-raw"
+        with pytest.raises(ValueError, match="dados brutos"):
+            Predictor.from_model(FakeModel(probs_for(0, 0.9)), meta)
+
+    def test_rejects_unknown_feature_set(self):
+        meta = make_metadata()
+        meta["feature_set"] = "pés"
+        with pytest.raises(ValueError, match="desconhecido"):
+            Predictor.from_model(FakeModel(probs_for(0, 0.9)), meta)
+
     def test_missing_model_files(self, tmp_path):
         with pytest.raises(FileNotFoundError, match="trainer"):
             Predictor(models_dir=tmp_path)
@@ -36,6 +48,13 @@ class TestPredictProba:
         p, model = make_predictor()
         p.predict_proba(make_raw_sequence())
         assert model.calls[0].shape == (1, SEQUENCE_LENGTH, FEATURE_SIZE)
+
+    def test_uses_feature_set_from_metadata(self):
+        model = FakeModel(probs_for(0, 0.9))
+        p = Predictor.from_model(model, make_metadata(feature_set="hands"))
+        p.predict_proba(make_raw_sequence())
+        assert p.feature_set == "hands"
+        assert model.calls[0].shape == (1, SEQUENCE_LENGTH, 134)
 
     def test_rejects_wrong_shape(self):
         p, _ = make_predictor()
@@ -74,6 +93,11 @@ class TestBuffer:
         for _ in range(SEQUENCE_LENGTH + 10):
             p.add_frame(np.zeros(RAW_FRAME_SIZE))
         assert len(p.buffer) == SEQUENCE_LENGTH
+
+    def test_rejects_frame_in_old_format(self):
+        p, _ = make_predictor()
+        with pytest.raises(ValueError):
+            p.add_frame(np.zeros(126))
 
     def test_reset(self):
         p, _ = make_predictor()

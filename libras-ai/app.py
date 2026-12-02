@@ -529,11 +529,11 @@ buf_pct_placeholder.markdown(
 
 # ─── Loop de captura ─────────────────────────────────────────────────────────
 if st.session_state["camera_active"]:
-    from src.detection.hand_detector import HandDetector
+    from src.detection.landmark_detector import LandmarkDetector
     from src.dialog.intent_mapper import IntentMapper
     from src.utils.helpers import get_sign_emoji
 
-    detector = HandDetector()
+    detector = LandmarkDetector()
     mapper = IntentMapper()
 
     # Carrega predictor somente se modelo existir

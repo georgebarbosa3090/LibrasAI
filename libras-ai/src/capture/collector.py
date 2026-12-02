@@ -4,17 +4,21 @@ Módulo de coleta interativa de amostras de sinais em Libras.
 
 Uso:
     python -m src.capture.collector
+
+Cada sequência vai para data/raw/<SINAL>/webcam_<sinalizador>_<n>.npy, com
+formato (30, 274) (src/features.py), e é registrada em data/raw/manifest.csv.
 """
 
 import os
+import re
 import cv2
 import numpy as np
-import time
 
-from src.detection.hand_detector import HandDetector
+from src.datasets.manifest import append_rows, normalize_signer
+from src.detection.landmark_detector import LandmarkDetector
+from src.model.artifacts import DATA_RAW_DIR as _DATA_RAW_DIR
 
-# Diretório base para salvar dados brutos
-DATA_RAW_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data", "raw")
+DATA_RAW_DIR = str(_DATA_RAW_DIR)
 
 # Configurações da sequência
 SEQUENCE_LENGTH = 30        # frames por sequência
@@ -44,18 +48,28 @@ def countdown(cap, frame_width, frame_height, seconds: int, message: str):
         cv2.waitKey(1000)
 
 
-def collect_sign(sign_name: str, num_sequences: int = NUM_SEQUENCES):
+def next_free_index(sign_dir: str, signer: str) -> int:
+    """Próximo n livre para webcam_<sinalizador>_<n>.npy (não sobrescreve nada)."""
+    pattern = re.compile(rf"^webcam_{re.escape(signer)}_(\d+)\.npy$")
+    used = [int(m.group(1)) for f in os.listdir(sign_dir) if (m := pattern.match(f))]
+    return max(used, default=-1) + 1
+
+
+def collect_sign(sign_name: str, num_sequences: int = NUM_SEQUENCES, signer: str = "local"):
     """
     Coleta amostras de vídeo para um sinal específico.
 
     Args:
         sign_name: Nome do sinal (ex: 'OI', 'OBRIGADO').
         num_sequences: Número de sequências a coletar.
+        signer: Identificador de quem está sinalizando (vai para o manifesto).
     """
-    sign_dir = os.path.join(DATA_RAW_DIR, sign_name.upper())
+    sign_name = sign_name.upper()
+    signer = normalize_signer(signer)
+    sign_dir = os.path.join(DATA_RAW_DIR, sign_name)
     ensure_dir(sign_dir)
 
-    detector = HandDetector()
+    detector = LandmarkDetector()
     cap = cv2.VideoCapture(0)
 
     if not cap.isOpened():
@@ -65,12 +79,11 @@ def collect_sign(sign_name: str, num_sequences: int = NUM_SEQUENCES):
     frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    # Calcula o próximo índice de sequência disponível
     existing = [f for f in os.listdir(sign_dir) if f.endswith(".npy")]
-    start_seq = len(existing)
+    start_seq = next_free_index(sign_dir, signer)
 
-    print(f"\n[INFO] Coletando sinal: {sign_name.upper()}")
-    print(f"[INFO] Sequências existentes: {start_seq}")
+    print(f"\n[INFO] Coletando sinal: {sign_name} (sinalizador: {signer})")
+    print(f"[INFO] Sequências existentes: {len(existing)}")
     print(f"[INFO] Novas sequências a gravar: {num_sequences}")
     print("[INFO] Pressione 'Q' para interromper a qualquer momento.\n")
 
@@ -114,7 +127,7 @@ def collect_sign(sign_name: str, num_sequences: int = NUM_SEQUENCES):
                         (30, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (200, 200, 200), 1)
 
             if detector.has_hands(results):
-                cv2.putText(frame, "MAO DETECTADA", (frame_width - 220, 35),
+                cv2.putText(frame, "MAOS DETECTADAS", (frame_width - 220, 35),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 120), 2)
 
             cv2.imshow("LibrasAI — Coleta de Dados", frame)
@@ -127,8 +140,13 @@ def collect_sign(sign_name: str, num_sequences: int = NUM_SEQUENCES):
 
         # Salva sequência
         if len(sequence_frames) == SEQUENCE_LENGTH:
-            save_path = os.path.join(sign_dir, f"{seq_idx}.npy")
-            np.save(save_path, np.array(sequence_frames))
+            filename = f"webcam_{signer}_{seq_idx}.npy"
+            save_path = os.path.join(sign_dir, filename)
+            np.save(save_path, np.array(sequence_frames, dtype=np.float32))
+            append_rows(DATA_RAW_DIR, [{
+                "file": f"{sign_name}/{filename}", "sign": sign_name, "signer": signer,
+                "source": "webcam", "origin": "", "frames": SEQUENCE_LENGTH,
+            }])
             print(f"  ✔ Sequência {seq_idx - start_seq + 1}/{num_sequences} salva → {save_path}")
         else:
             print(f"  ✗ Sequência {seq_idx - start_seq + 1} incompleta, ignorada.")
@@ -164,21 +182,19 @@ def main():
 
     choice = input("\n> ").strip().lower()
 
-    if choice == "sair":
-        return
-    elif choice == "todos":
+    if choice == "todos":
         for sign in signs_to_collect:
-            collect_sign(sign, NUM_SEQUENCES)
+            collect_sign(sign, NUM_SEQUENCES, signer)
     elif choice.isdigit() and 1 <= int(choice) <= len(signs_to_collect):
         sign = signs_to_collect[int(choice) - 1]
         qtd = input(f"Quantas sequências para '{sign}'? [{NUM_SEQUENCES}]: ").strip()
         num = int(qtd) if qtd.isdigit() else NUM_SEQUENCES
-        collect_sign(sign, num)
+        collect_sign(sign, num, signer)
     else:
         # Tenta interpretar como nome de sinal
         sign_input = choice.upper()
         if sign_input in [s.upper() for s in signs_to_collect]:
-            collect_sign(sign_input, NUM_SEQUENCES)
+            collect_sign(sign_input, NUM_SEQUENCES, signer)
         else:
             print(f"[ERRO] Opção inválida: '{choice}'")
 

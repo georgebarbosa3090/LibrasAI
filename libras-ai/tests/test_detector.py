@@ -1,6 +1,6 @@
 """
 test_detector.py
-Testes do HandDetector e da conversão de resultados do MediaPipe.
+Testes do LandmarkDetector (MediaPipe Holistic) e da conversão de resultados.
 """
 
 from types import SimpleNamespace
@@ -8,47 +8,56 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from src.detection.hand_detector import HandDetector, results_to_raw_frame
-from tests.helpers import make_hand
+from src.detection.landmark_detector import LandmarkDetector, results_to_raw_frame
+from src.features import ASPECT, FACE, FACE_INDICES, LEFT_HAND, POSE, POSE_INDICES, RAW_FRAME_SIZE, RIGHT_HAND
+from tests.helpers import make_face, make_hand, make_pose
 
 
-def fake_results(hands):
-    """Imita o objeto de resultados do MediaPipe: [(label, pontos 21x3)]."""
-    if not hands:
-        return SimpleNamespace(multi_hand_landmarks=None, multi_handedness=None)
-    landmarks, handedness = [], []
-    for label, pts in hands:
-        landmarks.append(SimpleNamespace(
-            landmark=[SimpleNamespace(x=float(x), y=float(y), z=float(z)) for x, y, z in pts]))
-        handedness.append(SimpleNamespace(classification=[SimpleNamespace(label=label)]))
-    return SimpleNamespace(multi_hand_landmarks=landmarks, multi_handedness=handedness)
+def landmark_list(points, visibility=None):
+    lms = []
+    for i, (x, y, z) in enumerate(points):
+        lm = SimpleNamespace(x=float(x), y=float(y), z=float(z))
+        if visibility is not None:
+            lm.visibility = float(visibility[i])
+        lms.append(lm)
+    return SimpleNamespace(landmark=lms)
+
+
+def fake_results(left=None, right=None, pose=None, visibility=None, face=None):
+    """Imita o objeto de resultados do MediaPipe Holistic."""
+    return SimpleNamespace(
+        left_hand_landmarks=landmark_list(left) if left is not None else None,
+        right_hand_landmarks=landmark_list(right) if right is not None else None,
+        pose_landmarks=landmark_list(pose, visibility) if pose is not None else None,
+        face_landmarks=landmark_list(face) if face is not None else None,
+    )
 
 
 class TestResultsToRawFrame:
-    def test_no_hands(self):
-        frame = results_to_raw_frame(fake_results([]))
-        assert frame.shape == (HandDetector.FEATURE_SIZE,) and not frame.any()
+    def test_nothing_detected(self):
+        frame = results_to_raw_frame(fake_results(), aspect=4 / 3)
+        assert frame.shape == (RAW_FRAME_SIZE,) and frame.dtype == np.float32
+        assert not frame[:ASPECT].any() and frame[ASPECT] == pytest.approx(4 / 3)
 
-    def test_uses_handedness_for_slot(self):
-        right, left = make_hand(seed=1), make_hand(seed=2)
-        frame = results_to_raw_frame(fake_results([("Right", right), ("Left", left)]))
-        np.testing.assert_allclose(frame[:63], left.reshape(-1), atol=1e-6)
-        np.testing.assert_allclose(frame[63:], right.reshape(-1), atol=1e-6)
+    def test_all_parts(self):
+        left, right, pose, face = make_hand(seed=1), make_hand(seed=2), make_pose(), make_face()
+        frame = results_to_raw_frame(fake_results(left, right, pose, np.ones(33), face))
+        np.testing.assert_allclose(frame[LEFT_HAND], left.reshape(-1), atol=1e-6)
+        np.testing.assert_allclose(frame[RIGHT_HAND], right.reshape(-1), atol=1e-6)
+        np.testing.assert_allclose(frame[POSE], pose[list(POSE_INDICES)].reshape(-1), atol=1e-6)
+        np.testing.assert_allclose(frame[FACE], face[list(FACE_INDICES)].reshape(-1), atol=1e-6)
 
-    def test_dtype(self):
-        frame = results_to_raw_frame(fake_results([("Left", make_hand())]))
-        assert frame.dtype == np.float32
-
-
-def test_constants():
-    assert HandDetector.FEATURE_SIZE == 126
-    assert (HandDetector.NUM_HANDS, HandDetector.NUM_LANDMARKS, HandDetector.NUM_COORDS) == (2, 21, 3)
+    def test_pose_visibility_used(self):
+        vis = np.ones(33)
+        vis[16] = 0.0
+        frame = results_to_raw_frame(fake_results(pose=make_pose(), visibility=vis))
+        assert not frame[POSE].reshape(-1, 3)[POSE_INDICES.index(16)].any()
 
 
 @pytest.fixture(scope="module")
 def detector():
     pytest.importorskip("mediapipe")
-    d = HandDetector()
+    d = LandmarkDetector()
     yield d
     d.close()
 
@@ -58,13 +67,15 @@ def blank_frame(h=480, w=640):
 
 
 class TestWithMediaPipe:
-    def test_blank_frame_has_no_hands(self, detector):
+    def test_blank_frame_has_nothing(self, detector):
         results = detector.detect(blank_frame())
         assert detector.has_hands(results) is False
 
-    def test_extract_landmarks_zeros(self, detector):
-        lm = detector.extract_landmarks(blank_frame())
-        assert lm.shape == (126,) and lm.dtype == np.float32 and not lm.any()
+    def test_extract_landmarks_records_aspect(self, detector):
+        lm = detector.extract_landmarks(blank_frame(h=360, w=640))
+        assert lm.shape == (RAW_FRAME_SIZE,) and lm.dtype == np.float32
+        assert not lm[:ASPECT].any()
+        assert lm[ASPECT] == pytest.approx(640 / 360)
 
     def test_draw_returns_frame(self, detector):
         frame = blank_frame()

@@ -7,10 +7,10 @@
     <title>LibrasAI</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="styles.css">
-    <!-- MediaPipe Hands (versões fixas) -->
+    <!-- MediaPipe Holistic: mãos, pose e rosto (versões fixas) -->
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466124/drawing_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js" crossorigin="anonymous"></script>
 </head>
 
 <body>
@@ -33,8 +33,8 @@
                 <div class="metric-value accent-cyan" id="metric-total">0</div>
             </div>
             <div class="metric-card">
-                <div class="metric-label">Mãos detectadas</div>
-                <div class="metric-value accent-purple" id="metric-hands">Nenhuma</div>
+                <div class="metric-label">Detecção</div>
+                <div class="metric-value accent-purple" id="metric-hands">—</div>
             </div>
         </div>
 
@@ -64,7 +64,7 @@
             <section class="results-panel" aria-label="Resultados">
                 <div class="sign-panel" id="sign-panel" aria-live="polite">
                     <div class="sign-waiting">🤙 Aguardando sinal...</div>
-                    <div class="dica">Posicione as mãos em frente à câmera</div>
+                    <div class="dica">Enquadre rosto, ombros e mãos na câmera</div>
                 </div>
 
                 <div class="chat-container" id="chat-container" aria-live="polite"></div>
@@ -82,6 +82,7 @@
         </main>
     </div>
 
+    <script src="landmarks.js"></script>
     <script src="app.js"></script>
 </body>
 

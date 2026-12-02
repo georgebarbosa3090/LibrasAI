@@ -13,7 +13,7 @@ from tensorflow.keras.layers import (
 )
 from tensorflow.keras.regularizers import l2
 
-from src.features import SEQUENCE_LENGTH, FEATURE_SIZE
+from src.features import FEATURE_SIZE, SEQUENCE_LENGTH
 
 
 @tf.keras.utils.register_keras_serializable(package="LibrasAI")

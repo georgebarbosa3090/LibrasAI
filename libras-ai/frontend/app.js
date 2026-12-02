@@ -1,21 +1,20 @@
 /*
  * LibrasAI — frontend
  *
- * O MediaPipe roda no navegador; só os pontos das mãos vão para o servidor.
- * Cada frame é convertido no MESMO formato bruto usado no treino
- * (src/features.py): 126 valores = [mão esquerda 63 | mão direita 63],
- * em coordenadas de imagem ESPELHADA (visão selfie), como o coletor Python.
+ * O MediaPipe Holistic roda no navegador; só os pontos (mãos, pose e rosto)
+ * vão para o servidor. Cada frame é convertido no MESMO formato bruto usado
+ * no treino (src/features.py) por landmarks.js, com o layout enviado pelo
+ * servidor. A imagem é espelhada ANTES da detecção, como no coletor Python
+ * e no importador de vídeos.
  *
  * Backend remoto (ex.: Colab + ngrok): abra a página com
  *   ?ws=wss://seu-endereco.ngrok-free.app/ws/predict
  */
 
-const NUM_LANDMARKS = 21;
-const HAND_SIZE = NUM_LANDMARKS * 3;          // 63
-const RAW_FRAME_SIZE = HAND_SIZE * 2;         // 126
-const SLOT = { Left: 0, Right: 1 };
+const EXPECTED_RAW_FORMAT = 'holistic-raw-v1';
 
 let sequenceLength = 30;      // atualizado pela mensagem "status" do servidor
+let layout = null;            // formato bruto, enviado pelo servidor
 const STRIDE = 5;             // envia uma janela a cada 5 frames novos
 const MAX_GAP_FRAMES = 15;    // sem mãos por ~0,5 s => fim do sinal, zera o buffer
 
@@ -39,6 +38,10 @@ const btnClearContext = $('btn-clear-context');
 const aiChatInput = $('ai-chat-input');
 const btnSendMessage = $('btn-send-message');
 
+// Canvas fora da tela onde o vídeo é desenhado espelhado antes do MediaPipe
+const mirrorCanvas = document.createElement('canvas');
+const mirrorCtx = mirrorCanvas.getContext('2d');
+
 let ws = null;
 let frames = [];
 let framesSinceSend = 0;
@@ -47,33 +50,6 @@ let awaitingResponse = false;
 let totalPredictions = 0;
 let currentContext = [];
 let activeSource = 'webcam';
-
-// ─── Conversão para o formato canônico ──────────────────────────────────────
-// O vídeo chega ao MediaPipe SEM espelhar. Para ficar igual ao coletor Python
-// (que espelha antes de detectar): x -> 1 - x e troca Left <-> Right.
-function toRawFrame(results) {
-    const frame = new Array(RAW_FRAME_SIZE).fill(0);
-    const hands = results.multiHandLandmarks || [];
-    const handedness = results.multiHandedness || [];
-    const used = [false, false];
-
-    hands.forEach((landmarks, i) => {
-        const reported = handedness[i] && handedness[i].label;
-        const label = reported === 'Left' ? 'Right' : reported === 'Right' ? 'Left' : null;
-        let slot = label in SLOT ? SLOT[label] : -1;
-        if (slot < 0 || used[slot]) slot = used.indexOf(false);
-        if (slot < 0) return;
-        used[slot] = true;
-
-        landmarks.forEach((lm, j) => {
-            const base = slot * HAND_SIZE + j * 3;
-            frame[base] = 1 - lm.x;
-            frame[base + 1] = lm.y;
-            frame[base + 2] = lm.z;
-        });
-    });
-    return frame;
-}
 
 function updateBufferBar() {
     const pct = Math.min(frames.length / sequenceLength, 1) * 100;
@@ -88,7 +64,8 @@ function resetBuffer(notifyServer) {
 }
 
 function pushFrame(results) {
-    const hasHands = results.multiHandLandmarks && results.multiHandLandmarks.length > 0;
+    if (!layout) return;                               // aguardando o servidor
+    const hasHands = LibrasLandmarks.hasHands(results);
 
     if (hasHands) {
         gapFrames = 0;
@@ -102,7 +79,8 @@ function pushFrame(results) {
     }
 
     // Frames sem mão no meio do sinal entram como zeros (mantém o tempo real)
-    frames.push(toRawFrame(results));
+    const aspect = mirrorCanvas.width / (mirrorCanvas.height || 1);
+    frames.push(LibrasLandmarks.buildRawFrame(results, layout, aspect));
     if (frames.length > sequenceLength) frames.shift();
     framesSinceSend++;
     updateBufferBar();
@@ -162,14 +140,26 @@ function connectWebSocket() {
 
 function handleStatus(data) {
     if (data.sequence_length) sequenceLength = data.sequence_length;
+    if (!data.layout || data.layout.raw_format !== EXPECTED_RAW_FORMAT) {
+        layout = null;
+        showBanner('Servidor e página em versões diferentes. Atualize o servidor e recarregue a página.');
+        return;
+    }
+    layout = data.layout;
+    resetBuffer(false);
     if (data.model_loaded) {
         modelBanner.hidden = true;
     } else {
-        modelBanner.hidden = false;
-        modelBanner.textContent =
-            'Modelo ainda não treinado. Colete amostras (python -m src.capture.collector) ' +
-            'e treine (python -m src.model.trainer). A câmera funciona, mas não há reconhecimento.';
+        showBanner(
+            'Modelo ainda não treinado. Importe uma base (python -m src.datasets.importer) ou ' +
+            'colete amostras (python -m src.capture.collector) e treine (python -m src.model.trainer). ' +
+            'A câmera funciona, mas não há reconhecimento.');
     }
+}
+
+function showBanner(text) {
+    modelBanner.hidden = false;
+    modelBanner.textContent = text;
 }
 
 function formatSign(label) {
@@ -220,34 +210,67 @@ function addChatMessage(title, text, kind) {
     chatContainer.scrollTop = chatContainer.scrollHeight;
 }
 
-// ─── MediaPipe ──────────────────────────────────────────────────────────────
-const MP_HANDS_VERSION = '0.4.1675469240';
-const hands = new Hands({
-    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@${MP_HANDS_VERSION}/${file}`,
+// ─── MediaPipe Holistic ─────────────────────────────────────────────────────
+const MP_HOLISTIC_VERSION = '0.5.1675471629';
+const holistic = new Holistic({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/holistic@${MP_HOLISTIC_VERSION}/${file}`,
 });
-hands.setOptions({
-    maxNumHands: 2,
+holistic.setOptions({
     modelComplexity: 1,
-    minDetectionConfidence: 0.7,
+    smoothLandmarks: true,
+    enableSegmentation: false,
+    refineFaceLandmarks: false,
+    minDetectionConfidence: 0.5,
     minTrackingConfidence: 0.5,
 });
-hands.onResults(onResults);
+holistic.onResults(onResults);
+
+// Espelha o frame atual e envia ao MediaPipe
+async function sendFrame() {
+    const w = videoElement.videoWidth;
+    const h = videoElement.videoHeight;
+    if (!w || !h) return;
+    if (mirrorCanvas.width !== w || mirrorCanvas.height !== h) {
+        mirrorCanvas.width = w;
+        mirrorCanvas.height = h;
+    }
+    mirrorCtx.setTransform(-1, 0, 0, 1, w, 0);
+    mirrorCtx.drawImage(videoElement, 0, 0, w, h);
+    await holistic.send({ image: mirrorCanvas });
+}
+
+function describeDetection(results) {
+    const nHands = (results.leftHandLandmarks ? 1 : 0) + (results.rightHandLandmarks ? 1 : 0);
+    const parts = [nHands === 1 ? '1 mão' : `${nHands} mãos`];
+    if (results.faceLandmarks) parts.push('rosto');
+    if (results.poseLandmarks) parts.push('corpo');
+    return { text: parts.join(' · '), any: nHands > 0 };
+}
 
 function onResults(results) {
     statusOverlay.hidden = true;
 
-    canvasElement.width = videoElement.videoWidth;
-    canvasElement.height = videoElement.videoHeight;
+    canvasElement.width = mirrorCanvas.width;
+    canvasElement.height = mirrorCanvas.height;
     canvasCtx.save();
     canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
 
-    const detected = results.multiHandLandmarks || [];
-    metricHands.textContent = detected.length ? `${detected.length}` : 'Nenhuma';
-    metricHands.className = detected.length ? 'metric-value accent-cyan' : 'metric-value accent-purple';
+    const detection = describeDetection(results);
+    metricHands.textContent = detection.text;
+    metricHands.className = detection.any ? 'metric-value accent-cyan' : 'metric-value accent-purple';
 
-    for (const landmarks of detected) {
-        drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, { color: '#22d3ee', lineWidth: 4 });
-        drawLandmarks(canvasCtx, landmarks, { color: '#a78bfa', lineWidth: 1, radius: 3 });
+    if (results.poseLandmarks && typeof POSE_CONNECTIONS !== 'undefined') {
+        drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS,
+            { color: 'rgba(241,245,249,0.45)', lineWidth: 2 });
+    }
+    if (results.faceLandmarks && layout) {
+        const facePoints = layout.face_indices.map((i) => results.faceLandmarks[i]).filter(Boolean);
+        drawLandmarks(canvasCtx, facePoints, { color: '#fcd34d', fillColor: '#fcd34d', lineWidth: 0, radius: 1.5 });
+    }
+    for (const hand of [results.leftHandLandmarks, results.rightHandLandmarks]) {
+        if (!hand) continue;
+        drawConnectors(canvasCtx, hand, HAND_CONNECTIONS, { color: '#22d3ee', lineWidth: 4 });
+        drawLandmarks(canvasCtx, hand, { color: '#a78bfa', lineWidth: 1, radius: 3 });
     }
     canvasCtx.restore();
 
@@ -257,7 +280,7 @@ function onResults(results) {
 // ─── Fontes de vídeo ────────────────────────────────────────────────────────
 async function processVideoFrame() {
     if (activeSource !== 'video' || videoElement.paused || videoElement.ended) return;
-    await hands.send({ image: videoElement });
+    await sendFrame();
     requestAnimationFrame(processVideoFrame);
 }
 
@@ -265,10 +288,12 @@ videoElement.addEventListener('play', () => {
     if (activeSource === 'video') processVideoFrame();
 });
 
+// Os pontos estão em coordenadas da imagem espelhada. Webcam: mostra o vídeo
+// espelhado (efeito espelho) e o desenho como está. Vídeo gravado: mostra o
+// vídeo original e espelha o desenho de volta para alinhar.
 function setMirrored(mirrored) {
-    const t = mirrored ? 'scaleX(-1)' : 'none';
-    videoElement.style.transform = t;
-    canvasElement.style.transform = t;
+    videoElement.style.transform = mirrored ? 'scaleX(-1)' : 'none';
+    canvasElement.style.transform = mirrored ? 'none' : 'scaleX(-1)';
 }
 
 btnWebcam.addEventListener('click', () => {
@@ -323,7 +348,7 @@ aiChatInput.addEventListener('keydown', (e) => {
 // ─── Inicialização ──────────────────────────────────────────────────────────
 const camera = new Camera(videoElement, {
     onFrame: async () => {
-        if (activeSource === 'webcam') await hands.send({ image: videoElement });
+        if (activeSource === 'webcam') await sendFrame();
     },
     width: 640,
     height: 480,

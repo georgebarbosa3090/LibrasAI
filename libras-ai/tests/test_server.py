@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server import MIN_AGREEMENT, SignSession, create_app
+from src.features import raw_layout
 from src.model.predictor import Predictor
 from tests.helpers import CLASS_NAMES, FakeModel, make_metadata, make_raw_sequence, probs_for
 
@@ -26,6 +27,7 @@ class TestHttp:
         assert r.status_code == 200 and "LibrasAI" in r.text
         assert client.get("/styles.css").status_code == 200
         assert client.get("/app.js").status_code == 200
+        assert client.get("/landmarks.js").status_code == 200
 
     def test_health_with_model(self):
         client, _ = make_client()
@@ -46,6 +48,8 @@ class TestWebSocket:
             assert status["type"] == "status"
             assert status["model_loaded"] is True
             assert status["sequence_length"] == 30
+            assert status["feature_set"] == "holistic"
+            assert status["layout"] == raw_layout()
 
     def test_prediction_and_commit_after_agreement(self):
         client, _ = make_client(index=2, confidence=0.9)

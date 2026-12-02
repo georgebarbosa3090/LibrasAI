@@ -13,7 +13,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from src.features import (
-    FEATURE_SIZE, FEATURE_VERSION, SEQUENCE_LENGTH, normalize_sequence,
+    RAW_FORMAT, RAW_FRAME_SIZE, SEQUENCE_LENGTH, get_feature_set, normalize_sequence,
     validate_raw_sequence,
 )
 from src.model.artifacts import DEFAULT_THRESHOLD, metadata_path, model_path, MODELS_DIR
@@ -23,7 +23,7 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 class Predictor:
     """
-    Recebe frames brutos (126,) e devolve o sinal mais provável.
+    Recebe frames brutos (274,) e devolve o sinal mais provável.
 
     Crie com ``Predictor()`` para carregar o modelo de ``models/``, ou com
     ``Predictor.from_model(model, metadata)`` para injetar um modelo (testes).
@@ -56,14 +56,22 @@ class Predictor:
         return obj
 
     def _setup(self, model, metadata: dict, threshold: Optional[float]):
+        retrain = "Treine novamente: python -m src.model.trainer"
+        if metadata.get("raw_format") != RAW_FORMAT:
+            raise ValueError(
+                f"Modelo treinado com dados brutos '{metadata.get('raw_format')}', mas o "
+                f"código usa '{RAW_FORMAT}'. Recolete/reimporte os dados. {retrain}"
+            )
+        feature_set = get_feature_set(metadata.get("feature_set", ""))
         version = metadata.get("feature_version")
-        if version != FEATURE_VERSION:
+        if version != feature_set.version:
             raise ValueError(
                 f"Modelo treinado com features '{version}', mas o código usa "
-                f"'{FEATURE_VERSION}'. Treine novamente: python -m src.model.trainer"
+                f"'{feature_set.version}'. {retrain}"
             )
-        if metadata.get("feature_size", FEATURE_SIZE) != FEATURE_SIZE:
-            raise ValueError("feature_size do modelo difere do código atual.")
+        if metadata.get("feature_size", feature_set.size) != feature_set.size:
+            raise ValueError(f"feature_size do modelo difere do código atual. {retrain}")
+        self.feature_set = feature_set.name
 
         self.model = model
         self.metadata = metadata
@@ -77,9 +85,9 @@ class Predictor:
 
     # ── Inferência sobre uma sequência completa ─────────────────────────────
     def predict_proba(self, raw_sequence) -> np.ndarray:
-        """Probabilidades por classe para uma sequência bruta (30, 126)."""
+        """Probabilidades por classe para uma sequência bruta (30, 274)."""
         raw = validate_raw_sequence(raw_sequence, self.sequence_length)
-        x = normalize_sequence(raw)[None, ...]
+        x = normalize_sequence(raw, self.feature_set)[None, ...]
         return np.asarray(self.model.predict(x, verbose=0)[0], dtype=np.float32)
 
     def top_k(self, probabilities: np.ndarray, k: int = 3) -> List[Tuple[str, float]]:
@@ -96,7 +104,10 @@ class Predictor:
 
     # ── Buffer circular (uso frame a frame, ex.: Streamlit) ─────────────────
     def add_frame(self, raw_frame: np.ndarray):
-        self.buffer.append(np.asarray(raw_frame, dtype=np.float32))
+        frame = np.asarray(raw_frame, dtype=np.float32)
+        if frame.shape != (RAW_FRAME_SIZE,):
+            raise ValueError(f"Frame com formato {frame.shape}; esperado ({RAW_FRAME_SIZE},).")
+        self.buffer.append(frame)
 
     def is_ready(self) -> bool:
         return len(self.buffer) == self.sequence_length

@@ -9,12 +9,13 @@ Uso:
 Protocolo do WebSocket (/ws/predict), mensagens JSON:
 
   Cliente -> servidor
-    {"type": "sequence", "frames": [[126 floats] x 30]}   janela de frames brutos
+    {"type": "sequence", "frames": [[274 floats] x 30]}   janela de frames brutos
     {"type": "reset"}                                      mãos saíram do quadro
     {"type": "chat", "text": "...", "context": "..."}      chat livre
 
   Servidor -> cliente
-    {"type": "status", "model_loaded": bool, "classes": [...], "sequence_length": 30}
+    {"type": "status", "model_loaded": bool, "classes": [...], "sequence_length": 30,
+     "feature_set": str|null, "layout": {...}}   layout = src.features.raw_layout()
     {"type": "prediction", "label": str|null, "confidence": float,
      "top": [[label, conf], ...], "committed": bool, "response": str|null}
     {"type": "chat", "text": "..."}
@@ -32,7 +33,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
 from src.dialog.intent_mapper import IntentMapper
-from src.features import RAW_FRAME_SIZE, SEQUENCE_LENGTH
+from src.features import SEQUENCE_LENGTH, raw_layout
 from src.model.artifacts import MODELS_DIR, model_available
 
 log = logging.getLogger("librasai")
@@ -105,7 +106,9 @@ def create_app(predictor=None, load_model: bool = True) -> FastAPI:
             "status": "ok",
             "model_loaded": p is not None,
             "classes": p.class_names if p else [],
+            "feature_set": p.feature_set if p else None,
             "feature_version": p.metadata.get("feature_version") if p else None,
+            "raw_format": raw_layout()["raw_format"],
         }
 
     @app.get("/api/metrics")
@@ -124,7 +127,8 @@ def create_app(predictor=None, load_model: bool = True) -> FastAPI:
             "model_loaded": p is not None,
             "classes": p.class_names if p else [],
             "sequence_length": p.sequence_length if p else SEQUENCE_LENGTH,
-            "raw_frame_size": RAW_FRAME_SIZE,
+            "feature_set": p.feature_set if p else None,
+            "layout": raw_layout(),
         })
 
         try:
