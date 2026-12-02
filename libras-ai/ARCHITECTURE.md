@@ -21,7 +21,7 @@ graph TD
     end
 
     subgraph ComputerVision["2. Módulo de Visão Computacional (Frontend)"]
-        MP["Google MediaPipe Hands<br>(Extração do 'esqueleto' da mão)"]:::mediaPipe
+        MP["Google MediaPipe Holistic<br>(mãos, pose e rosto)"]:::mediaPipe
     end
 
     subgraph ServerBackend["3. Servidor Backend (FastAPI / Servidor Nuvem)"]
@@ -51,7 +51,7 @@ O sistema opera de forma contínua e em tempo real, dividido em **três etapas p
    O usuário decide se usará a câmera do computador para executar os sinais ao vivo ou se fará o envio de um vídeo pré-gravado.
 
 2. **Processamento Leve de Imagem (Visão Computacional no Frontend):**
-   Para garantir que dados pesados de vídeo não trafeguem pela internet, usamos a tecnologia **Google MediaPipe** no próprio navegador do usuário. Ela isola e entende apenas a estrutura óssea das mãos (coordenadas espaciaais). Apenas essas coordenadas textuais – que são muito leves – são enviadas ao servidor pela conexão WebSocket.
+   Para garantir que dados pesados de vídeo não trafeguem pela internet, usamos a tecnologia **Google MediaPipe** no próprio navegador do usuário. Ela extrai apenas os pontos das mãos, do corpo e do rosto (coordenadas espaciais). Apenas essas coordenadas textuais – que são muito leves – são enviadas ao servidor pela conexão WebSocket.
 
 3. **Inteligência Central (Backend e Deep Learning):**
    O Servidor enxerga o tempo e o movimento contínuo da mão agrupando coordenadas (ex: a cada 30 quadros). Ele passa essa sequência de movimento por nossa **Rede Neural (LSTM)** que tem uma "atenção" treinada (layer de *Attention*) focada em reconhecer precisamente o sinal em Libras que acabou de ser feito.

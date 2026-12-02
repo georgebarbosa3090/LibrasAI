@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Dados e modelos locais (não versionar: são grandes e, no caso de bases
+# universitárias como V-LIBRASIL, a redistribuição não é permitida)
+libras-ai/data/
+libras-ai/models/
+*.npy
+*.npz
+*.keras
+*.h5
+*.pkl
+
+# Logs e saídas temporárias
+*.log
+pytest_results.txt
+tmp_*
+
+# Sistema/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Configuração local do Claude Code
+.claude/
