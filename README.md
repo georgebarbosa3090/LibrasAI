@@ -32,12 +32,12 @@ Todos os comandos são executados dentro de `libras-ai/`.
 
 ### 1a. Importar uma base universitária (recomendado)
 
-Baixe os vídeos no site oficial e extraia em uma pasta local. Os vídeos e os dados extraídos **não** vão para o Git: as licenças permitem só uso em pesquisa, sem redistribuição.
+Baixe os vídeos no site oficial e extraia em uma pasta local. Os vídeos e os dados extraídos **não** vão para o Git (são dezenas de GB e cada base tem sua licença; cite as bases em trabalhos que as usarem).
 
 | Base | Conteúdo | Onde obter |
 |---|---|---|
-| MINDS-Libras (UFMG) | 20 sinais, 12 sinalizadores, ~1.150 vídeos | [Zenodo 2667329](https://zenodo.org/records/2667329) |
-| V-LIBRASIL (UFPE) | 1.364 sinais, 3 sinalizadores, ~4.000 vídeos | [libras.cin.ufpe.br](https://libras.cin.ufpe.br/) / [IEEE DataPort](https://ieee-dataport.org/documents/v-librasil-new-dataset-signs-brazilian-sign-language-libras) |
+| MINDS-Libras (UFMG), CC BY 4.0 | 20 sinais, 12 sinalizadores, ~1.150 vídeos, 65 GB em 12 zips | [Zenodo 2667329](https://zenodo.org/records/2667329) |
+| V-LIBRASIL (UFPE), uso em pesquisa, sem redistribuição | 1.364 sinais, 3 sinalizadores, ~4.000 vídeos | [libras.cin.ufpe.br](https://libras.cin.ufpe.br/) / [IEEE DataPort](https://ieee-dataport.org/documents/v-librasil-new-dataset-signs-brazilian-sign-language-libras) |
 
 ```bash
 # 1) confira como os nomes dos arquivos foram interpretados (não processa nada)

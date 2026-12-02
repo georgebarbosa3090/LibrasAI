@@ -94,9 +94,16 @@ def parse_path(relative: str, patterns: Sequence[re.Pattern]) -> Optional[Tuple[
     return None
 
 
+def _is_metadata(relative: Path) -> bool:
+    """Arquivos de sistema que acompanham zips criados no macOS (__MACOSX, ._arquivo)."""
+    return any(part == "__MACOSX" or part.startswith("._") for part in relative.parts)
+
+
 def find_videos(root: Path) -> Iterator[Path]:
-    for path in sorted(Path(root).rglob("*")):
-        if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS:
+    root = Path(root)
+    for path in sorted(root.rglob("*")):
+        if (path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
+                and not _is_metadata(path.relative_to(root))):
             yield path
 
 

@@ -97,6 +97,18 @@ def video_tree(tmp_path):
 
 
 class TestImport:
+    def test_ignores_macos_metadata(self, tmp_path):
+        root = tmp_path / "MINDS"
+        for rel in ("Sinalizador07/Canon/12EspelhoSinalizador07-5.mp4",
+                    "__MACOSX/Sinalizador07/Canon/._12EspelhoSinalizador07-5.mp4",
+                    "Sinalizador07/Canon/._12EspelhoSinalizador07-4.mp4"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(b"")
+        summary = import_videos(root, tmp_path / "raw", preset="minds", dry_run=True,
+                                log=lambda *_: None)
+        assert (summary["found"], summary["unmatched"]) == (1, 0)
+        assert summary["signs"] == {"ESPELHO": 1} and summary["signers"] == ["07"]
+
     def test_dry_run_writes_nothing(self, video_tree, tmp_path):
         out = tmp_path / "raw"
         summary = import_videos(video_tree, out, preset="pastas", dry_run=True,
