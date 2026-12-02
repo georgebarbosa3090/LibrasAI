@@ -39,6 +39,15 @@ Baixe os vídeos no site oficial e extraia em uma pasta local. Os vídeos e os d
 | MINDS-Libras (UFMG), CC BY 4.0 | 20 sinais, 12 sinalizadores, ~1.150 vídeos, 65 GB em 12 zips | [Zenodo 2667329](https://zenodo.org/records/2667329) |
 | V-LIBRASIL (UFPE), uso em pesquisa, sem redistribuição | 1.364 sinais, 3 sinalizadores, ~4.000 vídeos | [libras.cin.ufpe.br](https://libras.cin.ufpe.br/) / [IEEE DataPort](https://ieee-dataport.org/documents/v-librasil-new-dataset-signs-brazilian-sign-language-libras) |
 
+**MINDS-Libras automático:** baixa do Zenodo, confere o MD5, importa e apaga cada zip, sem precisar dos 65 GB livres. Se for interrompido, rode de novo e ele continua.
+
+```bash
+python -m src.datasets.minds --dest C:/bases/MINDS              # todos os 12 sinalizadores
+python -m src.datasets.minds --dest C:/bases/MINDS --signers 7,3   # só alguns
+```
+
+**Outras bases ou vídeos já baixados:**
+
 ```bash
 # 1) confira como os nomes dos arquivos foram interpretados (não processa nada)
 python -m src.datasets.importer C:/bases/MINDS --preset minds --dry-run
