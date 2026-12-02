@@ -283,7 +283,8 @@ div[data-testid="stVideo"] { border-radius: 12px; overflow: hidden; }
 
 # ─── Verificar disponibilidade do modelo ──────────────────────────────────────
 def check_model_available() -> bool:
-    return os.path.exists(os.path.join(MODELS_DIR, "libras_lstm.h5"))
+    from src.model.artifacts import model_available
+    return model_available()
 
 
 def load_predictor_cached():
@@ -336,7 +337,7 @@ with st.sidebar:
         st.markdown('<span class="badge badge-active">✓ Modelo Carregado</span>', unsafe_allow_html=True)
 
         import json
-        meta_path = os.path.join(MODELS_DIR, "model_metadata.json")
+        meta_path = os.path.join(MODELS_DIR, "model_metadata.json")  # ver src/model/artifacts.py
         if os.path.exists(meta_path):
             with open(meta_path, "r") as f:
                 meta = json.load(f)
@@ -528,11 +529,11 @@ buf_pct_placeholder.markdown(
 
 # ─── Loop de captura ─────────────────────────────────────────────────────────
 if st.session_state["camera_active"]:
-    from src.detection.hand_detector import HandDetector
+    from src.detection.landmark_detector import LandmarkDetector
     from src.dialog.intent_mapper import IntentMapper
     from src.utils.helpers import get_sign_emoji
 
-    detector = HandDetector()
+    detector = LandmarkDetector()
     mapper = IntentMapper()
 
     # Carrega predictor somente se modelo existir
@@ -565,7 +566,7 @@ if st.session_state["camera_active"]:
 
             # Detecção de mãos
             results = detector.detect(frame)
-            landmarks = detector.extract_landmarks(frame)
+            landmarks = detector.landmarks_from_results(results)
             detector.draw_landmarks(frame, results)
 
             # FPS

@@ -121,7 +121,6 @@ body {
     width: 100%;
     height: 100%;
     object-fit: cover;
-    transform: scaleX(-1); /* Espelhar imagem */
 }
 
 .output_canvas {
@@ -131,8 +130,8 @@ body {
     width: 100%;
     height: 100%;
     object-fit: cover;
-    transform: scaleX(-1); /* Espelhar esqueleto mediapipe perfeitamente com a camera */
     z-index: 10;
+    pointer-events: none; /* deixa os controles do vídeo gravado clicáveis */
 }
 
 .status-overlay {
@@ -143,7 +142,8 @@ body {
     border-radius: 8px;
     color: var(--accent-cyan);
     font-weight: bold;
-    display: none;
+    max-width: 90%;
+    text-align: center;
 }
 
 .results-panel {
@@ -349,4 +349,26 @@ body {
 }
 .btn-small:hover {
     background: rgba(255,255,255,0.1);
+}
+
+/* ─── Fase 0: estados e mensagens ─────────────────────────────────────────── */
+[hidden] { display: none !important; }
+
+.model-banner {
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fcd34d;
+    border-radius: 12px;
+    padding: 12px 16px;
+    margin-bottom: 24px;
+    font-size: 0.95rem;
+}
+
+.chat-message.chat-user { border-left: 4px solid var(--accent-blue); }
+.chat-message.chat-assistant { border-left: 4px solid var(--accent-green); }
+
+@media (max-width: 800px) {
+    body { padding: 12px; }
+    .dashboard { grid-template-columns: 1fr; }
+    .main-content { grid-template-columns: 1fr; }
 }

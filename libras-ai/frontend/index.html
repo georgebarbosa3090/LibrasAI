@@ -4,91 +4,85 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LibrasAI — Assistente Otimizado</title>
-    <!-- Fonte Inter -->
+    <title>LibrasAI</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="styles.css">
-    <!-- MediaPipe Hands -->
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"
-        crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"
-        crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <!-- MediaPipe Holistic: mãos, pose e rosto (versões fixas) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466124/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js" crossorigin="anonymous"></script>
 </head>
 
 <body>
 
     <div class="container">
-        <div class="libras-header">
+        <header class="libras-header">
             <h1>🤟 LibrasAI</h1>
-            <p>Aprenda com Inteligência Artificial em tempo real (Colab-Ready)</p>
-        </div>
+            <p>Reconhecimento de sinais de Libras em tempo real</p>
+        </header>
+
+        <div class="model-banner" id="model-banner" role="status" hidden></div>
 
         <div class="dashboard">
             <div class="metric-card">
-                <div class="metric-label">Status Websocket</div>
-                <div class="metric-value" id="ws-status">🔴 Desconectado</div>
+                <div class="metric-label">Servidor</div>
+                <div class="metric-value" id="ws-status">Desconectado</div>
             </div>
             <div class="metric-card">
-                <div class="metric-label">Predições via IA</div>
+                <div class="metric-label">Predições</div>
                 <div class="metric-value accent-cyan" id="metric-total">0</div>
             </div>
             <div class="metric-card">
-                <div class="metric-label">Mãos Detectadas</div>
-                <div class="metric-value accent-purple" id="metric-hands">Não</div>
+                <div class="metric-label">Detecção</div>
+                <div class="metric-value accent-purple" id="metric-hands">—</div>
             </div>
         </div>
 
-        <div class="main-content">
-            <!-- Coluna Principal: Câmera/Vídeo -->
-            <div class="video-section">
-                <!-- Seletor de Fonte -->
+        <main class="main-content">
+            <!-- Coluna principal: câmera/vídeo -->
+            <section class="video-section" aria-label="Câmera">
                 <div class="source-selector">
-                    <button id="btn-webcam" class="source-btn active">🎥 Webcam Ao Vivo</button>
-                    <button id="btn-video" class="source-btn">📁 Vídeo Gravado</button>
-                    <input type="file" id="video-upload" accept="video/mp4,video/webm,video/ogg" style="display: none;">
+                    <button id="btn-webcam" class="source-btn active" type="button">🎥 Webcam ao vivo</button>
+                    <button id="btn-video" class="source-btn" type="button">📁 Vídeo gravado</button>
+                    <input type="file" id="video-upload" accept="video/mp4,video/webm,video/ogg" hidden>
                 </div>
 
-                <!-- Câmera e Canvas -->
                 <div class="video-container">
-                <video id="input_video" class="input_video" autoplay playsinline></video>
-                <canvas id="output_canvas" class="output_canvas"></canvas>
-                <div class="status-overlay" id="status-overlay">Carregando MediaPipe...</div>
-            </div>
-            
-            <!-- Context Tracker (Optional view) -->
-            <div class="context-tracker">
-                <span class="context-label">Contexto atual:</span>
-                <span id="current-context-text" class="context-text">Nenhum sinal detectado ainda...</span>
-                <button id="btn-clear-context" class="btn-small" title="Limpar contexto">🗑️</button>
-            </div>
-        </div>
+                    <video id="input_video" class="input_video" autoplay playsinline muted></video>
+                    <canvas id="output_canvas" class="output_canvas"></canvas>
+                    <div class="status-overlay" id="status-overlay">Carregando MediaPipe...</div>
+                </div>
 
-        <!-- Painel de Resultados -->
-            <div class="results-panel">
-                <div class="sign-panel" id="sign-panel">
+                <div class="context-tracker">
+                    <span class="context-label">Contexto atual:</span>
+                    <span id="current-context-text" class="context-text">Nenhum sinal detectado ainda...</span>
+                    <button id="btn-clear-context" class="btn-small" type="button" title="Limpar contexto" aria-label="Limpar contexto">🗑️</button>
+                </div>
+            </section>
+
+            <!-- Painel de resultados -->
+            <section class="results-panel" aria-label="Resultados">
+                <div class="sign-panel" id="sign-panel" aria-live="polite">
                     <div class="sign-waiting">🤙 Aguardando sinal...</div>
-                    <div class="dica">Posicione sua mão enfrente a câmera</div>
+                    <div class="dica">Enquadre rosto, ombros e mãos na câmera</div>
                 </div>
 
-                <div class="chat-container" id="chat-container">
-                    <!-- Histórico de chat vai aqui -->
-                </div>
+                <div class="chat-container" id="chat-container" aria-live="polite"></div>
 
-                <!-- Input para conversar com a IA -->
                 <div class="chat-input-wrapper">
-                    <input type="text" id="ai-chat-input" placeholder="Pergunte à IA com base no contexto..." autocomplete="off">
-                    <button id="btn-send-message">Enviar</button>
+                    <input type="text" id="ai-chat-input" placeholder="Pergunte à IA com base no contexto..."
+                        autocomplete="off" aria-label="Mensagem para a IA" maxlength="1000">
+                    <button id="btn-send-message" type="button">Enviar</button>
                 </div>
 
-                <div class="loading-bar-container">
+                <div class="loading-bar-container" aria-hidden="true">
                     <div class="loading-bar-fill" id="buffer-bar"></div>
                 </div>
-            </div>
-        </div>
+            </section>
+        </main>
     </div>
 
+    <script src="landmarks.js"></script>
     <script src="app.js"></script>
 </body>
 
