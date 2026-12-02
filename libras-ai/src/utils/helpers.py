@@ -36,8 +36,9 @@ def load_model_metadata(models_dir: str) -> Optional[dict]:
 
 
 def model_exists(models_dir: str) -> bool:
-    """Verifica se o modelo treinado existe."""
-    return os.path.exists(os.path.join(models_dir, "libras_lstm.h5"))
+    """Verifica se o modelo treinado e seus metadados existem."""
+    from src.model.artifacts import model_available
+    return model_available(models_dir)
 
 
 def count_training_samples(data_raw_dir: str) -> dict:
@@ -58,35 +59,6 @@ def count_training_samples(data_raw_dir: str) -> dict:
             counts[sign] = len(npy_files)
 
     return counts
-
-
-def normalize_landmarks(landmarks: np.ndarray) -> np.ndarray:
-    """
-    Normaliza landmarks em relação ao pulso (ponto 0).
-    Opcional — para robustez adicional ao deslocamento.
-
-    Args:
-        landmarks: Array (126,) de coordenadas.
-
-    Returns:
-        Array (126,) normalizado.
-    """
-    if landmarks.sum() == 0:
-        return landmarks
-
-    normalized = landmarks.copy()
-    # Normaliza cada mão separadamente
-    for hand_idx in range(2):
-        offset = hand_idx * 63  # 21 pontos × 3 coords
-        wrist = normalized[offset:offset + 3].copy()
-        if wrist.sum() != 0:  # Se a mão está presente
-            for pt_idx in range(21):
-                base = offset + pt_idx * 3
-                normalized[base] -= wrist[0]      # x
-                normalized[base + 1] -= wrist[1]  # y
-                normalized[base + 2] -= wrist[2]  # z
-
-    return normalized
 
 
 def format_confidence(confidence: float) -> str:

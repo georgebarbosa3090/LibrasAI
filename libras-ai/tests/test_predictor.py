@@ -1,157 +1,82 @@
-"""
-test_predictor.py
-Testes unitários para o módulo Predictor (sem modelo real).
-Usa um modelo mockado para validar o comportamento do buffer e threshold.
-"""
-
-import os
-import sys
-import json
-import tempfile
 import numpy as np
 import pytest
-from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-SEQUENCE_LENGTH = 30
-FEATURE_SIZE = 126
-CLASS_NAMES = ["OI", "OBRIGADO", "SIM", "NAO", "LIBRAS"]
-NUM_CLASSES = len(CLASS_NAMES)
+from src.features import FEATURE_SIZE, RAW_FRAME_SIZE, SEQUENCE_LENGTH
+from src.model.predictor import Predictor
+from tests.helpers import CLASS_NAMES, FakeModel, make_metadata, make_raw_sequence, probs_for
 
 
-def make_fake_model(predicted_class: int = 0, confidence: float = 0.9):
-    """Cria um modelo keras mockado que retorna probabilidades fixas."""
-    model = MagicMock()
-    probs = np.zeros((1, NUM_CLASSES))
-    probs[0, predicted_class] = confidence
-    probs[0, (predicted_class + 1) % NUM_CLASSES] = 1 - confidence
-    model.predict.return_value = probs
-    model.output_shape = (None, NUM_CLASSES)
-    return model
+def make_predictor(index=2, confidence=0.9, threshold=None):
+    model = FakeModel(probs_for(index, confidence))
+    return Predictor.from_model(model, make_metadata(), threshold=threshold), model
 
 
-def make_metadata(tmp_dir: str) -> str:
-    """Cria arquivo de metadados temporário."""
-    metadata = {
-        "class_names": CLASS_NAMES,
-        "num_classes": NUM_CLASSES,
-        "sequence_length": SEQUENCE_LENGTH,
-        "feature_size": FEATURE_SIZE,
-        "confidence_threshold": 0.70,
-    }
-    path = os.path.join(tmp_dir, "model_metadata.json")
-    with open(path, "w") as f:
-        json.dump(metadata, f)
-    return path
+class TestSetup:
+    def test_threshold_from_metadata(self):
+        p, _ = make_predictor()
+        assert p.threshold == pytest.approx(0.7)
+
+    def test_threshold_override(self):
+        p, _ = make_predictor(threshold=0.5)
+        assert p.threshold == 0.5
+
+    def test_rejects_other_feature_version(self):
+        meta = make_metadata()
+        meta["feature_version"] = "antigo"
+        with pytest.raises(ValueError, match="Treine novamente"):
+            Predictor.from_model(FakeModel(probs_for(0, 0.9)), meta)
+
+    def test_missing_model_files(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match="trainer"):
+            Predictor(models_dir=tmp_path)
 
 
-@pytest.fixture
-def predictor_with_mock():
-    """Predictor com modelo mockado e metadados temporários."""
-    from src.model.predictor import Predictor
+class TestPredictProba:
+    def test_model_receives_normalized_input(self):
+        p, model = make_predictor()
+        p.predict_proba(make_raw_sequence())
+        assert model.calls[0].shape == (1, SEQUENCE_LENGTH, FEATURE_SIZE)
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        meta_path = make_metadata(tmp_dir)
-        model_path = os.path.join(tmp_dir, "libras_lstm.h5")
+    def test_rejects_wrong_shape(self):
+        p, _ = make_predictor()
+        with pytest.raises(ValueError):
+            p.predict_proba(np.zeros((SEQUENCE_LENGTH, 42)))
 
-        # Cria arquivo .h5 vazio para simular existência
-        open(model_path, "w").close()
+    def test_classify_above_threshold(self):
+        p, _ = make_predictor(index=2, confidence=0.9)
+        sign, conf = p.classify(p.predict_proba(make_raw_sequence()))
+        assert sign == CLASS_NAMES[2]
+        assert conf == pytest.approx(0.9)
 
-        predictor = Predictor.__new__(Predictor)
-        predictor.threshold = 0.70
-        predictor.class_names = CLASS_NAMES
-        predictor.metadata = {}
-        from collections import deque
-        predictor.buffer = deque(maxlen=SEQUENCE_LENGTH)
-        predictor.model = make_fake_model(predicted_class=0, confidence=0.95)
+    def test_classify_below_threshold(self):
+        p, _ = make_predictor(index=2, confidence=0.5)
+        assert p.classify(p.predict_proba(make_raw_sequence())) is None
 
-        yield predictor
+    def test_top_k_sorted(self):
+        p, _ = make_predictor(index=1, confidence=0.6)
+        top = p.top_k(p.predict_proba(make_raw_sequence()), 3)
+        assert len(top) == 3
+        assert top[0][0] == CLASS_NAMES[1]
+        assert [c for _, c in top] == sorted([c for _, c in top], reverse=True)
 
 
 class TestBuffer:
-    def test_buffer_empty_initially(self, predictor_with_mock):
-        p = predictor_with_mock
-        assert not p.is_ready()
+    def test_fills_and_predicts(self):
+        p, _ = make_predictor()
+        assert p.predict() is None and p.get_top_predictions() == []
+        for frame in make_raw_sequence():
+            p.add_frame(frame)
+        assert p.is_ready() and p.buffer_progress == 1.0
+        assert p.predict()[0] == CLASS_NAMES[2]
 
-    def test_buffer_progress_zero(self, predictor_with_mock):
-        p = predictor_with_mock
-        assert p.buffer_progress == 0.0
+    def test_buffer_is_circular(self):
+        p, _ = make_predictor()
+        for _ in range(SEQUENCE_LENGTH + 10):
+            p.add_frame(np.zeros(RAW_FRAME_SIZE))
+        assert len(p.buffer) == SEQUENCE_LENGTH
 
-    def test_buffer_fills_up(self, predictor_with_mock):
-        p = predictor_with_mock
-        for _ in range(SEQUENCE_LENGTH):
-            p.add_frame(np.zeros(FEATURE_SIZE, dtype=np.float32))
-        assert p.is_ready()
-
-    def test_buffer_progress_full(self, predictor_with_mock):
-        p = predictor_with_mock
-        for _ in range(SEQUENCE_LENGTH):
-            p.add_frame(np.zeros(FEATURE_SIZE, dtype=np.float32))
-        assert p.buffer_progress == 1.0
-
-    def test_reset_clears_buffer(self, predictor_with_mock):
-        p = predictor_with_mock
-        for _ in range(10):
-            p.add_frame(np.zeros(FEATURE_SIZE, dtype=np.float32))
+    def test_reset(self):
+        p, _ = make_predictor()
+        p.add_frame(np.zeros(RAW_FRAME_SIZE))
         p.reset_buffer()
-        assert not p.is_ready()
         assert p.buffer_progress == 0.0
-
-
-class TestPredict:
-    def _fill_buffer(self, p):
-        for _ in range(SEQUENCE_LENGTH):
-            p.add_frame(np.random.rand(FEATURE_SIZE).astype(np.float32))
-
-    def test_predict_returns_none_when_not_ready(self, predictor_with_mock):
-        p = predictor_with_mock
-        result = p.predict()
-        assert result is None
-
-    def test_predict_returns_sign_above_threshold(self, predictor_with_mock):
-        p = predictor_with_mock
-        p.model = make_fake_model(predicted_class=0, confidence=0.95)
-        self._fill_buffer(p)
-        result = p.predict()
-        assert result is not None
-        sign, confidence = result
-        assert sign == CLASS_NAMES[0]
-        assert confidence == pytest.approx(0.95, abs=0.01)
-
-    def test_predict_returns_none_below_threshold(self, predictor_with_mock):
-        p = predictor_with_mock
-        p.model = make_fake_model(predicted_class=0, confidence=0.50)
-        p.threshold = 0.70
-        self._fill_buffer(p)
-        result = p.predict()
-        assert result is None
-
-    def test_predict_returns_correct_class(self, predictor_with_mock):
-        p = predictor_with_mock
-        p.model = make_fake_model(predicted_class=2, confidence=0.88)  # SIM
-        self._fill_buffer(p)
-        result = p.predict()
-        assert result is not None
-        assert result[0] == "SIM"
-
-
-class TestTopPredictions:
-    def test_top_predictions_empty_buffer(self, predictor_with_mock):
-        p = predictor_with_mock
-        assert p.get_top_predictions() == []
-
-    def test_top_predictions_returns_n_items(self, predictor_with_mock):
-        p = predictor_with_mock
-        for _ in range(SEQUENCE_LENGTH):
-            p.add_frame(np.random.rand(FEATURE_SIZE).astype(np.float32))
-        tops = p.get_top_predictions(n=3)
-        assert len(tops) == 3
-
-    def test_top_predictions_sorted_by_confidence(self, predictor_with_mock):
-        p = predictor_with_mock
-        for _ in range(SEQUENCE_LENGTH):
-            p.add_frame(np.random.rand(FEATURE_SIZE).astype(np.float32))
-        tops = p.get_top_predictions(n=3)
-        confidences = [c for _, c in tops]
-        assert confidences == sorted(confidences, reverse=True)

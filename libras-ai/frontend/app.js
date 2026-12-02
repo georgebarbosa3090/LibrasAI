@@ -1,253 +1,344 @@
-const videoElement = document.getElementById('input_video');
-const canvasElement = document.getElementById('output_canvas');
-const canvasCtx = canvasElement.getContext('2d');
-const signPanel = document.getElementById('sign-panel');
-const chatContainer = document.getElementById('chat-container');
-const bufferBar = document.getElementById('buffer-bar');
-const wsStatus = document.getElementById('ws-status');
-const metricTotal = document.getElementById('metric-total');
-const metricHands = document.getElementById('metric-hands');
-const statusOverlay = document.getElementById('status-overlay');
+/*
+ * LibrasAI — frontend
+ *
+ * O MediaPipe roda no navegador; só os pontos das mãos vão para o servidor.
+ * Cada frame é convertido no MESMO formato bruto usado no treino
+ * (src/features.py): 126 valores = [mão esquerda 63 | mão direita 63],
+ * em coordenadas de imagem ESPELHADA (visão selfie), como o coletor Python.
+ *
+ * Backend remoto (ex.: Colab + ngrok): abra a página com
+ *   ?ws=wss://seu-endereco.ngrok-free.app/ws/predict
+ */
 
-// Nomes Elementos Novos
-const btnWebcam = document.getElementById('btn-webcam');
-const btnVideo = document.getElementById('btn-video');
-const videoUpload = document.getElementById('video-upload');
-const currentContextText = document.getElementById('current-context-text');
-const btnClearContext = document.getElementById('btn-clear-context');
-const aiChatInput = document.getElementById('ai-chat-input');
-const btnSendMessage = document.getElementById('btn-send-message');
+const NUM_LANDMARKS = 21;
+const HAND_SIZE = NUM_LANDMARKS * 3;          // 63
+const RAW_FRAME_SIZE = HAND_SIZE * 2;         // 126
+const SLOT = { Left: 0, Right: 1 };
+
+let sequenceLength = 30;      // atualizado pela mensagem "status" do servidor
+const STRIDE = 5;             // envia uma janela a cada 5 frames novos
+const MAX_GAP_FRAMES = 15;    // sem mãos por ~0,5 s => fim do sinal, zera o buffer
+
+const $ = (id) => document.getElementById(id);
+const videoElement = $('input_video');
+const canvasElement = $('output_canvas');
+const canvasCtx = canvasElement.getContext('2d');
+const signPanel = $('sign-panel');
+const chatContainer = $('chat-container');
+const bufferBar = $('buffer-bar');
+const wsStatus = $('ws-status');
+const metricTotal = $('metric-total');
+const metricHands = $('metric-hands');
+const statusOverlay = $('status-overlay');
+const modelBanner = $('model-banner');
+const btnWebcam = $('btn-webcam');
+const btnVideo = $('btn-video');
+const videoUpload = $('video-upload');
+const currentContextText = $('current-context-text');
+const btnClearContext = $('btn-clear-context');
+const aiChatInput = $('ai-chat-input');
+const btnSendMessage = $('btn-send-message');
 
 let ws = null;
-let currentSequence = [];
-const SEQUENCE_LENGTH = 30;
+let frames = [];
+let framesSinceSend = 0;
+let gapFrames = 0;
+let awaitingResponse = false;
 let totalPredictions = 0;
 let currentContext = [];
 let activeSource = 'webcam';
-let videoRAF = null;
+
+// ─── Conversão para o formato canônico ──────────────────────────────────────
+// O vídeo chega ao MediaPipe SEM espelhar. Para ficar igual ao coletor Python
+// (que espelha antes de detectar): x -> 1 - x e troca Left <-> Right.
+function toRawFrame(results) {
+    const frame = new Array(RAW_FRAME_SIZE).fill(0);
+    const hands = results.multiHandLandmarks || [];
+    const handedness = results.multiHandedness || [];
+    const used = [false, false];
+
+    hands.forEach((landmarks, i) => {
+        const reported = handedness[i] && handedness[i].label;
+        const label = reported === 'Left' ? 'Right' : reported === 'Right' ? 'Left' : null;
+        let slot = label in SLOT ? SLOT[label] : -1;
+        if (slot < 0 || used[slot]) slot = used.indexOf(false);
+        if (slot < 0) return;
+        used[slot] = true;
+
+        landmarks.forEach((lm, j) => {
+            const base = slot * HAND_SIZE + j * 3;
+            frame[base] = 1 - lm.x;
+            frame[base + 1] = lm.y;
+            frame[base + 2] = lm.z;
+        });
+    });
+    return frame;
+}
+
+function updateBufferBar() {
+    const pct = Math.min(frames.length / sequenceLength, 1) * 100;
+    bufferBar.style.width = pct + '%';
+}
+
+function resetBuffer(notifyServer) {
+    frames = [];
+    framesSinceSend = 0;
+    updateBufferBar();
+    if (notifyServer) send({ type: 'reset' });
+}
+
+function pushFrame(results) {
+    const hasHands = results.multiHandLandmarks && results.multiHandLandmarks.length > 0;
+
+    if (hasHands) {
+        gapFrames = 0;
+    } else {
+        gapFrames++;
+        if (frames.length === 0) return;               // nada a acompanhar
+        if (gapFrames >= MAX_GAP_FRAMES) {              // sinal terminou
+            resetBuffer(true);
+            return;
+        }
+    }
+
+    // Frames sem mão no meio do sinal entram como zeros (mantém o tempo real)
+    frames.push(toRawFrame(results));
+    if (frames.length > sequenceLength) frames.shift();
+    framesSinceSend++;
+    updateBufferBar();
+
+    if (frames.length === sequenceLength && framesSinceSend >= STRIDE && !awaitingResponse) {
+        if (send({ type: 'sequence', frames })) {
+            awaitingResponse = true;
+            framesSinceSend = 0;
+        }
+    }
+}
+
+// ─── WebSocket ──────────────────────────────────────────────────────────────
+function websocketUrl() {
+    const override = new URLSearchParams(window.location.search).get('ws');
+    if (override) return override;
+    if (window.location.protocol === 'file:') return 'ws://localhost:8000/ws/predict';
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/ws/predict`;
+}
+
+function send(payload) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+        return true;
+    }
+    return false;
+}
 
 function connectWebSocket() {
-    // Para simplificar, tenta achar a URL dinamicamente ou localhost
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    // Se estiver rodando sem servidor HTTP (file://), força localhost:8000
-    const host = (window.location.protocol === 'file:') ? 'localhost:8000' : window.location.host;
-    
-    const wsUrl = `${wsProtocol}//${host}/ws/predict`;
-    console.log(`Conectando WS em ${wsUrl}`);
-    
-    ws = new WebSocket(wsUrl);
+    ws = new WebSocket(websocketUrl());
 
     ws.onopen = () => {
-        wsStatus.innerHTML = '🟢 Conectado';
+        wsStatus.textContent = 'Conectado';
         wsStatus.className = 'metric-value accent-green';
     };
 
     ws.onclose = () => {
-        wsStatus.innerHTML = '🔴 Desconectado';
+        wsStatus.textContent = 'Desconectado';
         wsStatus.className = 'metric-value';
+        awaitingResponse = false;
         setTimeout(connectWebSocket, 3000);
     };
 
     ws.onmessage = (event) => {
-        const data = JSON.parse(event.data);
-        handlePredictionOutput(data);
+        let data;
+        try { data = JSON.parse(event.data); } catch { return; }
+
+        switch (data.type) {
+            case 'status': handleStatus(data); break;
+            case 'prediction': awaitingResponse = false; handlePrediction(data); break;
+            case 'chat': addChatMessage('LibrasAI', data.text, 'assistant'); break;
+            case 'error': awaitingResponse = false; console.warn('[LibrasAI]', data.message); break;
+        }
     };
 }
 
-function handlePredictionOutput(data) {
-    if(!data) return;
-    
-    totalPredictions++;
-    metricTotal.innerText = totalPredictions;
-
-    // Atualiza Painel Secundário
-    signPanel.innerHTML = `
-        <div style="font-size:2.5rem;">🤟</div>
-        <div class="sign-name">${data.prediction.replace('_', ' ')}</div>
-        <div class="sign-confidence">Confiança: ${(data.confidence * 100).toFixed(1)}%</div>
-    `;
-
-    // Atualiza Chat se houver resposta válida
-    if (data.prediction !== "INDEFINIDO") {
-        const signText = data.prediction.replace('_', ' ');
-        if(currentContext.length === 0 || currentContext[currentContext.length-1] !== signText) {
-             currentContext.push(signText);
-             currentContextText.innerText = currentContext.join(' ');
-        }
-
-        const msgHtml = `
-            <div class="chat-message">
-                <div class="chat-sinal">${signText}</div>
-                <div class="chat-text">${data.response || '...'}</div>
-            </div>
-        `;
-        chatContainer.insertAdjacentHTML('beforeend', msgHtml);
-        chatContainer.scrollTop = chatContainer.scrollHeight;
+function handleStatus(data) {
+    if (data.sequence_length) sequenceLength = data.sequence_length;
+    if (data.model_loaded) {
+        modelBanner.hidden = true;
+    } else {
+        modelBanner.hidden = false;
+        modelBanner.textContent =
+            'Modelo ainda não treinado. Colete amostras (python -m src.capture.collector) ' +
+            'e treine (python -m src.model.trainer). A câmera funciona, mas não há reconhecimento.';
     }
 }
 
-// Configuração do MediaPipe
-statusOverlay.style.display = 'block';
+function formatSign(label) {
+    return label.replace(/_/g, ' ');
+}
 
-const hands = new Hands({locateFile: (file) => {
-  return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
-}});
+function handlePrediction(data) {
+    totalPredictions++;
+    metricTotal.textContent = totalPredictions;
 
-hands.setOptions({
-  maxNumHands: 1,
-  modelComplexity: 1,
-  minDetectionConfidence: 0.7,
-  minTrackingConfidence: 0.7
+    signPanel.replaceChildren();
+    const name = document.createElement('div');
+    const conf = document.createElement('div');
+    name.className = 'sign-name';
+    conf.className = 'sign-confidence';
+
+    if (data.label) {
+        name.textContent = formatSign(data.label);
+        conf.textContent = `Confiança: ${(data.confidence * 100).toFixed(1)}%`;
+    } else {
+        name.textContent = '…';
+        const best = data.top && data.top[0];
+        conf.textContent = best
+            ? `Incerto (talvez ${formatSign(best[0])}, ${(best[1] * 100).toFixed(0)}%)`
+            : 'Incerto';
+    }
+    signPanel.append(name, conf);
+
+    if (data.committed && data.label) {
+        const sign = formatSign(data.label);
+        currentContext.push(sign);
+        currentContextText.textContent = currentContext.join(' ');
+        addChatMessage(sign, data.response || '', 'sign');
+    }
+}
+
+function addChatMessage(title, text, kind) {
+    const msg = document.createElement('div');
+    msg.className = `chat-message chat-${kind}`;
+    const head = document.createElement('div');
+    head.className = 'chat-sinal';
+    head.textContent = title;
+    const body = document.createElement('div');
+    body.className = 'chat-text';
+    body.textContent = text;
+    msg.append(head, body);
+    chatContainer.append(msg);
+    chatContainer.scrollTop = chatContainer.scrollHeight;
+}
+
+// ─── MediaPipe ──────────────────────────────────────────────────────────────
+const MP_HANDS_VERSION = '0.4.1675469240';
+const hands = new Hands({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@${MP_HANDS_VERSION}/${file}`,
 });
-
+hands.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.7,
+    minTrackingConfidence: 0.5,
+});
 hands.onResults(onResults);
 
 function onResults(results) {
-    statusOverlay.style.display = 'none';
+    statusOverlay.hidden = true;
 
-    // Ajustar o canvas para o tamanho do video
     canvasElement.width = videoElement.videoWidth;
     canvasElement.height = videoElement.videoHeight;
-    
     canvasCtx.save();
     canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
-    
-    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-        metricHands.innerHTML = 'Sim';
-        metricHands.className = 'metric-value accent-cyan';
 
-        for (const landmarks of results.multiHandLandmarks) {
-            drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 5});
-            drawLandmarks(canvasCtx, landmarks, {color: '#FF0000', lineWidth: 2});
-            
-            // Extrair coordenadas X, Y (21 * 2 = 42 coordenadas)
-            // Caso seu modelo tenha treinado com Z, basta incluir lm.z
-            let coords = [];
-            landmarks.forEach(lm => {
-                coords.push(lm.x, lm.y); 
-            });
+    const detected = results.multiHandLandmarks || [];
+    metricHands.textContent = detected.length ? `${detected.length}` : 'Nenhuma';
+    metricHands.className = detected.length ? 'metric-value accent-cyan' : 'metric-value accent-purple';
 
-            currentSequence.push(coords);
-
-            // Interface do Buffer
-            const pct = (currentSequence.length / SEQUENCE_LENGTH) * 100;
-            bufferBar.style.width = pct + '%';
-
-            // Envia apenas quando chegar no final da sequência (janela deslizante simples)
-            if (currentSequence.length === SEQUENCE_LENGTH) {
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ 
-                        sequence: currentSequence, 
-                        timestamp: Date.now() 
-                    }));
-                }
-                // Limpa o buffer para o próximo
-                currentSequence = [];
-                bufferBar.style.width = '0%';
-            }
-        }
-    } else {
-        metricHands.innerHTML = 'Não';
-        metricHands.className = 'metric-value accent-purple';
-        // Opcional: Esvaziar buffer se a mão sumir
-        // currentSequence = []; 
-        // bufferBar.style.width = '0%';
+    for (const landmarks of detected) {
+        drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, { color: '#22d3ee', lineWidth: 4 });
+        drawLandmarks(canvasCtx, landmarks, { color: '#a78bfa', lineWidth: 1, radius: 3 });
     }
-    
     canvasCtx.restore();
+
+    pushFrame(results);
 }
 
-// Função para disparar frames do vídeo gravado
+// ─── Fontes de vídeo ────────────────────────────────────────────────────────
 async function processVideoFrame() {
     if (activeSource !== 'video' || videoElement.paused || videoElement.ended) return;
-    await hands.send({image: videoElement});
-    videoRAF = requestAnimationFrame(processVideoFrame);
+    await hands.send({ image: videoElement });
+    requestAnimationFrame(processVideoFrame);
 }
 
 videoElement.addEventListener('play', () => {
-    if (activeSource === 'video') {
-         processVideoFrame();
-    }
+    if (activeSource === 'video') processVideoFrame();
 });
 
-// Eventos de Seleção de Fonte
+function setMirrored(mirrored) {
+    const t = mirrored ? 'scaleX(-1)' : 'none';
+    videoElement.style.transform = t;
+    canvasElement.style.transform = t;
+}
+
 btnWebcam.addEventListener('click', () => {
     if (activeSource === 'webcam') return;
     activeSource = 'webcam';
     btnWebcam.classList.add('active');
     btnVideo.classList.remove('active');
-    videoElement.src = '';
-    videoElement.removeAttribute('controls');
-    videoElement.style.transform = 'scaleX(-1)';
-    canvasElement.style.transform = 'scaleX(-1)';
-    camera.start();
+    videoElement.removeAttribute('src');
+    videoElement.controls = false;
+    setMirrored(true);
+    resetBuffer(true);
+    startCamera();
 });
 
 btnVideo.addEventListener('click', () => {
     activeSource = 'video';
     btnVideo.classList.add('active');
     btnWebcam.classList.remove('active');
-    camera.stop(); 
-    videoElement.style.transform = 'none'; 
-    canvasElement.style.transform = 'none';
+    camera.stop();
+    setMirrored(false);
+    resetBuffer(true);
     videoUpload.click();
 });
 
 videoUpload.addEventListener('change', (e) => {
     const file = e.target.files[0];
-    if (file) {
-        const url = URL.createObjectURL(file);
-        videoElement.src = url;
-        videoElement.controls = true;
-        videoElement.play();
-    }
+    if (!file) return;
+    videoElement.src = URL.createObjectURL(file);
+    videoElement.controls = true;
+    videoElement.play();
 });
 
-// Eventos do Contexto e Chat IA
+// ─── Contexto e chat ────────────────────────────────────────────────────────
 btnClearContext.addEventListener('click', () => {
     currentContext = [];
-    currentContextText.innerText = 'Nenhum sinal detectado ainda...';
+    currentContextText.textContent = 'Nenhum sinal detectado ainda...';
+    resetBuffer(true);
 });
 
 btnSendMessage.addEventListener('click', () => {
     const text = aiChatInput.value.trim();
     if (!text) return;
-    
-    const msgHtml = `
-        <div class="chat-message" style="border-left: 4px solid var(--accent-blue);">
-            <div class="chat-sinal">Você (Chat Livre)</div>
-            <div class="chat-text">${text}</div>
-        </div>
-    `;
-    chatContainer.insertAdjacentHTML('beforeend', msgHtml);
-    chatContainer.scrollTop = chatContainer.scrollHeight;
-
-    if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-            type: 'chat_message',
-            text: text,
-            context: currentContext.join(' ')
-        }));
-    }
-    
+    addChatMessage('Você', text, 'user');
+    send({ type: 'chat', text, context: currentContext.join(' ') });
     aiChatInput.value = '';
 });
 
-aiChatInput.addEventListener('keypress', (e) => {
+aiChatInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') btnSendMessage.click();
 });
 
-// Inicializar a Câmera
+// ─── Inicialização ──────────────────────────────────────────────────────────
 const camera = new Camera(videoElement, {
-  onFrame: async () => {
-    if (activeSource === 'webcam') {
-        await hands.send({image: videoElement});
-    }
-  },
-  width: 640,
-  height: 480
+    onFrame: async () => {
+        if (activeSource === 'webcam') await hands.send({ image: videoElement });
+    },
+    width: 640,
+    height: 480,
 });
 
-// Start loop
-camera.start();
+function startCamera() {
+    statusOverlay.hidden = false;
+    statusOverlay.textContent = 'Carregando câmera e MediaPipe...';
+    camera.start().catch((err) => {
+        statusOverlay.textContent =
+            'Não foi possível acessar a câmera. Verifique a permissão do navegador ou use "Vídeo gravado".';
+        console.error(err);
+    });
+}
+
+setMirrored(true);
+startCamera();
 connectWebSocket();

@@ -93,7 +93,7 @@ def collect_sign(sign_name: str, num_sequences: int = NUM_SEQUENCES):
             frame = cv2.flip(frame, 1)
             results = detector.detect(frame)
             detector.draw_landmarks(frame, results)
-            landmarks = detector.extract_landmarks(frame)
+            landmarks = detector.landmarks_from_results(results)
             sequence_frames.append(landmarks)
 
             # HUD (heads-up display)
